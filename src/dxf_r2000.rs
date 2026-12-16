@@ -33,9 +33,22 @@ pub const APP: &str = "TTUKTTAK";
 
 struct W {
     next: u64,
+    /// Image files the drawing links, in first-use order.
+    images: Vec<ImageDef>,
+    /// Whether any wipeout was written (its class and settings follow).
+    wipeouts: bool,
     /// Linetype group 6 and scale 48 of the entity being written.
     lt: Option<String>,
     ltscale: f64,
+}
+
+/// An IMAGEDEF object: one per linked file, with a reactor per image.
+struct ImageDef {
+    path: String,
+    handle: String,
+    size: [f64; 2],
+    /// (reactor handle, image entity handle)
+    reactors: Vec<(String, String)>,
 }
 
 impl W {
@@ -485,6 +498,144 @@ fn polyface(o: &mut Out, w: &mut W, owner: &str, layer: &str, color: EntColor, f
     head(o, w, "SEQEND", &pl, layer, color);
 }
 
+/// The groups IMAGE and WIPEOUT share.
+#[allow(clippy::too_many_arguments)]
+fn raster_body(o: &mut Out, pos: DVec3, u: DVec3, v: DVec3, size: [f64; 2], def: &str, reactor: &str, clip: Option<&[DVec2]>) {
+    o.g(90, 0);
+    o.p(10, pos);
+    o.f(11, u.x);
+    o.f(21, u.y);
+    o.f(31, u.z);
+    o.f(12, v.x);
+    o.f(22, v.y);
+    o.f(32, v.z);
+    o.f(13, size[0]);
+    o.f(23, size[1]);
+    o.g(340, def);
+    // Show, show when not aligned with the screen, use the clip.
+    o.g(70, if clip.is_some() { 7 } else { 3 });
+    o.g(280, if clip.is_some() { 1 } else { 0 });
+    o.g(281, 50);
+    o.g(282, 50);
+    o.g(283, 0);
+    o.g(360, reactor);
+    let rect = vec![DVec2::splat(-0.5), DVec2::new(size[0] - 0.5, size[1] - 0.5)];
+    let (kind, pts): (i32, Vec<DVec2>) = match clip {
+        Some(c) if c.len() > 2 => {
+            // A polygon clip is closed: its first point again at the end.
+            let mut c = c.to_vec();
+            if c.first() != c.last() {
+                c.push(c[0]);
+            }
+            (2, c)
+        }
+        Some(c) if c.len() == 2 => (1, c.to_vec()),
+        _ => (1, rect),
+    };
+    o.g(71, kind);
+    o.g(91, pts.len());
+    for p in pts {
+        o.f(14, p.x);
+        o.f(24, p.y);
+    }
+}
+
+/// CLASSES entries, root dictionary entries and objects for the images
+/// and wipeouts written.
+fn raster_objects(w: &mut W, doc: &Document) -> (String, String, String) {
+    let mut classes = Out(String::new());
+    let mut root = Out(String::new());
+    let mut objs = Out(String::new());
+    let class = |o: &mut Out, name: &str, cpp: &str, app: &str, flags: i32, entity: bool| {
+        o.g(0, "CLASS");
+        o.g(1, name);
+        o.g(2, cpp);
+        o.g(3, app);
+        o.g(90, flags);
+        o.g(280, 0);
+        o.g(281, if entity { 1 } else { 0 });
+    };
+    if !w.images.is_empty() {
+        class(&mut classes, "IMAGE", "AcDbRasterImage", "ISM", 127, true);
+        class(&mut classes, "IMAGEDEF", "AcDbRasterImageDef", "ISM", 0, false);
+        class(&mut classes, "IMAGEDEF_REACTOR", "AcDbRasterImageDefReactor", "ISM", 1, false);
+        class(&mut classes, "RASTERVARIABLES", "AcDbRasterVariables", "ISM", 0, false);
+        let dict = w.handle();
+        let vars = w.handle();
+        root.g(3, "ACAD_IMAGE_DICT");
+        root.g(350, &dict);
+        root.g(3, "ACAD_IMAGE_VARS");
+        root.g(350, &vars);
+        objs.g(0, "DICTIONARY");
+        objs.g(5, &dict);
+        objs.g(330, "A");
+        objs.g(100, "AcDbDictionary");
+        objs.g(281, 1);
+        let mut used = std::collections::HashSet::new();
+        for d in &w.images {
+            // Entry names: the file name without its folder, made unique.
+            let stem = std::path::Path::new(&d.path.replace('\\', "/")).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "IMAGE".into());
+            let mut name = stem.clone();
+            let mut k = 1;
+            while !used.insert(name.to_uppercase()) {
+                k += 1;
+                name = format!("{stem}_{k}");
+            }
+            objs.g(3, name);
+            objs.g(350, &d.handle);
+        }
+        objs.g(0, "RASTERVARIABLES");
+        objs.g(5, &vars);
+        objs.g(330, "A");
+        objs.g(100, "AcDbRasterVariables");
+        objs.g(90, 0);
+        objs.g(70, if doc.image_frame { 1 } else { 0 });
+        objs.g(71, 1);
+        objs.g(72, 0);
+        for d in &w.images {
+            objs.g(0, "IMAGEDEF");
+            objs.g(5, &d.handle);
+            objs.g(102, "{ACAD_REACTORS");
+            objs.g(330, &dict);
+            for (r, _) in &d.reactors {
+                objs.g(330, r);
+            }
+            objs.g(102, "}");
+            objs.g(330, &dict);
+            objs.g(100, "AcDbRasterImageDef");
+            objs.g(90, 0);
+            objs.g(1, &d.path);
+            objs.f(10, d.size[0]);
+            objs.f(20, d.size[1]);
+            objs.f(11, 1.0);
+            objs.f(21, 1.0);
+            objs.g(280, 1);
+            objs.g(281, 0);
+            for (r, img) in &d.reactors {
+                objs.g(0, "IMAGEDEF_REACTOR");
+                objs.g(5, r);
+                objs.g(330, img);
+                objs.g(100, "AcDbRasterImageDefReactor");
+                objs.g(90, 2);
+                objs.g(330, img);
+            }
+        }
+    }
+    if w.wipeouts {
+        class(&mut classes, "WIPEOUT", "AcDbWipeout", "WipeOut|AutoCAD Express Tool|expresstools@autodesk.com", 127, true);
+        class(&mut classes, "WIPEOUTVARIABLES", "AcDbWipeoutVariables", "WipeOut|AutoCAD Express Tool|expresstools@autodesk.com", 0, false);
+        let vars = w.handle();
+        root.g(3, "ACAD_WIPEOUT_VARS");
+        root.g(350, &vars);
+        objs.g(0, "WIPEOUTVARIABLES");
+        objs.g(5, &vars);
+        objs.g(330, "A");
+        objs.g(100, "AcDbWipeoutVariables");
+        objs.g(70, if doc.wipeout_frame { 1 } else { 0 });
+    }
+    (classes.0, root.0, objs.0)
+}
+
 fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entity, owner: &str) {
     let layer = layer_name(doc, e);
     let layer = layer.as_str();
@@ -504,6 +655,31 @@ fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entit
             o.g(100, "AcDbLine");
             o.p(10, *a);
             o.p(11, *b);
+        }
+        Geom::Image(img) => {
+            let def = match w.images.iter().position(|d| d.path == img.path) {
+                Some(k) => k,
+                None => {
+                    let handle = w.handle();
+                    w.images.push(ImageDef { path: img.path.clone(), handle, size: img.size, reactors: Vec::new() });
+                    w.images.len() - 1
+                }
+            };
+            let reactor = w.handle();
+            let h = head(o, w, "IMAGE", ms, layer, c);
+            o.g(100, "AcDbRasterImage");
+            raster_body(o, img.pos, img.u, img.v, img.size, &w.images[def].handle, &reactor, img.clip.as_deref());
+            w.images[def].reactors.push((reactor, h));
+        }
+        Geom::Wipeout(pts) => {
+            w.wipeouts = true;
+            head(o, w, "WIPEOUT", ms, layer, c);
+            o.g(100, "AcDbWipeout");
+            // A one-pixel image over the bounding box; the polygon clips it.
+            let (lo, hi) = pts.iter().fold((DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            let (dx, dy) = ((hi.x - lo.x).max(1e-9), (hi.y - lo.y).max(1e-9));
+            let clip: Vec<DVec2> = pts.iter().map(|p| DVec2::new((p.x - lo.x) / dx - 0.5, 0.5 - (p.y - lo.y) / dy)).collect();
+            raster_body(o, DVec3::new(lo.x, lo.y, pts.first().map_or(0.0, |p| p.z)), DVec3::X * dx, DVec3::Y * dy, [1.0, 1.0], "0", "0", Some(&clip));
         }
         Geom::XLine { base, dir, ray } => {
             let kind = if *ray { "RAY" } else { "XLINE" };
@@ -602,7 +778,7 @@ fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entit
 }
 
 pub fn write(doc: &Document) -> Vec<u8> {
-    let mut w = W { next: FIRST_HANDLE, lt: None, ltscale: 1.0 };
+    let mut w = W { next: FIRST_HANDLE, lt: None, ltscale: 1.0, images: Vec::new(), wipeouts: false };
 
     // Layers; layer 0 must exist.
     let mut layers = Out(String::new());
@@ -758,8 +934,12 @@ pub fn write(doc: &Document) -> Vec<u8> {
     };
     let current = doc.layers.get(doc.current_layer).map(|l| l.name.as_str()).unwrap_or("0");
     let current_style = doc.current_text_style().name;
+    let (classes, root_dict, objects) = raster_objects(&mut w, doc);
     let seed = format!("{:X}", w.next);
     let out = TEMPLATE
+        .replace("{{CLASSES}}", &classes)
+        .replace("{{ROOT_DICT}}", &root_dict)
+        .replace("{{OBJECTS}}", &objects)
         .replace("{{EXTMIN}}", &point(lo))
         .replace("{{EXTMAX}}", &point(hi))
         .replace("{{TEXTSIZE}}", &{
@@ -1005,6 +1185,45 @@ mod tests {
             assert_eq!(back.entities[2].linetype, "");
             assert!(back.pattern("", back.entities[0].layer).is_some());
         }
+    }
+
+    #[test]
+    fn keeps_images_and_wipeouts() {
+        let mut doc = Document::default();
+        let img = |pos: DVec3, clip: Option<Vec<DVec2>>| crate::doc::Image { path: r"C:\도면\사진 1.png".into(), pos, u: DVec3::new(0.5, 0.0, 0.0), v: DVec3::new(0.0, 0.5, 0.0), size: [200.0, 100.0], clip };
+        doc.entities.push(ent(0, Geom::Line(DVec3::ZERO, DVec3::new(100.0, 0.0, 0.0))));
+        doc.entities.push(ent(0, Geom::Wipeout(vec![DVec3::new(10.0, 10.0, 0.0), DVec3::new(60.0, 10.0, 0.0), DVec3::new(35.0, 70.0, 0.0)])));
+        doc.entities.push(ent(0, Geom::Image(Box::new(img(DVec3::new(120.0, 0.0, 0.0), None)))));
+        let tri = vec![DVec2::new(20.0, 10.0), DVec2::new(180.0, 10.0), DVec2::new(100.0, 95.0)];
+        doc.entities.push(ent(0, Geom::Image(Box::new(img(DVec3::new(0.0, 80.0, 0.0), Some(tri.clone()))))));
+        // One in a block, so its definition is shared from the blocks section.
+        let block = std::sync::Arc::new(crate::doc::Block { name: "사진틀".into(), base: DVec3::ZERO, ents: vec![ent(0, Geom::Image(Box::new(img(DVec3::ZERO, None))))] });
+        doc.blocks.push(block.clone());
+        doc.entities.push(ent(0, Geom::Insert(Box::new(crate::doc::Insert::new(block, DVec3::new(300.0, 0.0, 0.0))))));
+        doc.wipeout_frame = false;
+
+        let (back, report) = crate::dxf::load(&write(&doc)).unwrap();
+        assert!(report.unsupported.is_empty(), "{:?}", report.unsupported);
+        assert!(!back.wipeout_frame && back.image_frame);
+        let Geom::Wipeout(w) = &back.entities[1].geom else { panic!("{}", back.entities[1].geom.kind_name()) };
+        assert_eq!(w.len(), 3);
+        for (a, b) in w.iter().zip([DVec3::new(10.0, 10.0, 0.0), DVec3::new(60.0, 10.0, 0.0), DVec3::new(35.0, 70.0, 0.0)]) {
+            assert!(a.distance(b) < 1e-9, "{a} {b}");
+        }
+        let Geom::Image(a) = &back.entities[2].geom else { panic!() };
+        assert_eq!(a.path, r"C:\도면\사진 1.png");
+        assert_eq!(a.size, [200.0, 100.0]);
+        assert!(a.clip.is_none());
+        let o = a.outline();
+        assert!(o[0].distance(DVec3::new(120.0, 50.0, 0.0)) < 1e-9 && o[2].distance(DVec3::new(220.0, 0.0, 0.0)) < 1e-9, "{o:?}");
+        let Geom::Image(b) = &back.entities[3].geom else { panic!() };
+        assert_eq!(b.clip.as_deref().map(|c| c.len()), Some(4), "closed polygon, first point repeated");
+        assert_eq!(b.clip_pixels(), tri);
+        let Geom::Insert(i) = &back.entities[4].geom else { panic!() };
+        assert!(matches!(i.block.ents[0].geom, Geom::Image(_)));
+        // R12 has neither: outlines only.
+        let (old, _) = crate::dxf::load(&crate::dxf_write::write_r12(&doc)).unwrap();
+        assert!(old.entities.iter().all(|e| !matches!(e.geom, Geom::Image(_) | Geom::Wipeout(_))));
     }
 
     #[test]

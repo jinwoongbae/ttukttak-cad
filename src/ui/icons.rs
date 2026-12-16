@@ -25,6 +25,8 @@ pub enum Icon {
     InsertBlock,
     BlockEdit,
     AttDef,
+    Wipeout,
+    Image,
     Explode,
     Move,
     Copy,
@@ -215,6 +217,21 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             poly(&[(11.0, 17.0), (19.5, 5.5), (22.0, 8.0), (13.5, 19.5)], true, st);
             line(at(11.0, 17.0), at(10.5, 20.5));
             line(at(10.5, 20.5), at(13.5, 19.5));
+        }
+        Icon::Wipeout => {
+            // Lines behind, an empty patch over them.
+            line(at(3.0, 5.0), at(21.0, 5.0));
+            for y in [11.0, 16.0] {
+                line(at(3.0, y), at(6.0, y));
+                line(at(18.0, y), at(21.0, y));
+            }
+            poly(&[(7.0, 8.0), (17.0, 8.0), (17.0, 19.0), (7.0, 19.0)], true, thin);
+        }
+        Icon::Image => {
+            // A picture: frame, sun and hills.
+            poly(&[(3.0, 5.0), (21.0, 5.0), (21.0, 19.0), (3.0, 19.0)], true, st);
+            p.circle_stroke(at(8.5, 9.5), 1.8 * s, st);
+            poly(&[(3.5, 18.0), (9.5, 12.5), (13.0, 15.5), (16.0, 12.0), (20.5, 17.0)], false, st);
         }
         Icon::AttDef => {
             // A tag label with a value line.

@@ -40,6 +40,8 @@ const DRAW: &[Tool] = &[
     t(Icon::Point, "점", "POINT", "PO"),
     t(Icon::Ellipse, "타원", "ELLIPSE", "EL"),
     t(Icon::Hatch, "해치", "HATCH", "H"),
+    t(Icon::Wipeout, "가림", "WIPEOUT", "WO"),
+    t(Icon::Image, "이미지", "IMAGEATTACH", "IM"),
 ];
 const ANNOTATE: &[Tool] = &[
     t(Icon::Text, "문자", "TEXT", "DT"),
@@ -256,6 +258,9 @@ impl App {
                 self.s.modified = false;
                 self.report = LoadReport::default();
                 self.s.info(format!("저장됨: {}", path.display()));
+                if self.s.doc.folder.is_none() {
+                    self.s.doc.folder = path.parent().map(Into::into);
+                }
                 self.s.path = Some(path);
                 true
             }
@@ -316,6 +321,13 @@ impl App {
 
     fn run(&mut self, cmd: &str) {
         self.cmd_text.clear();
+        // Images: pick the file in a dialog, then place it.
+        if crate::tools::by_name(cmd).is_some_and(|c| c.name() == "이미지") {
+            let Some(p) = rfd::FileDialog::new().add_filter("이미지", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif"]).pick_file() else { return };
+            self.s.start(cmd);
+            self.s.submit(&p.to_string_lossy());
+            return;
+        }
         self.s.start(cmd);
     }
 
@@ -340,6 +352,11 @@ impl App {
                     Some(v) => self.set_view(v, now),
                     None => self.zoom_extents(now),
                 }
+                return;
+            }
+            // Typed image commands also get the file dialog.
+            if crate::tools::by_name(t).is_some_and(|c| c.name() == "이미지") {
+                self.run(t);
                 return;
             }
         }
@@ -632,6 +649,17 @@ impl App {
                         self.s.edit_doc(Some(0x17_5CA1E), |d| d.ltscale = lts);
                     }
                     ui.end_row();
+                    ui.label("테두리");
+                    ui.horizontal(|ui| {
+                        let (mut wf, mut imf) = (self.s.doc.wipeout_frame, self.s.doc.image_frame);
+                        if ui.checkbox(&mut wf, "가림 영역").on_hover_text("가림 영역의 윤곽선 표시 (WIPEOUT 프레임)").changed() {
+                            self.s.edit_doc(None, |d| d.wipeout_frame = wf);
+                        }
+                        if ui.checkbox(&mut imf, "이미지").on_hover_text("이미지의 윤곽선 표시 (IMAGEFRAME)").changed() {
+                            self.s.edit_doc(None, |d| d.image_frame = imf);
+                        }
+                    });
+                    ui.end_row();
                     ui.label("객체 수");
                     ui.label(self.s.doc.entities.len().to_string());
                     ui.end_row();
@@ -809,6 +837,28 @@ impl App {
                 num(ui, "X", &mut p.x, &mut changed);
                 num(ui, "Y", &mut p.y, &mut changed);
                 num(ui, "Z", &mut p.z, &mut changed);
+            }
+            Geom::Image(img) => {
+                ro(ui, "파일", img.path.clone());
+                ro(ui, "픽셀", format!("{} × {}", img.size[0], img.size[1]));
+                num(ui, "위치 X", &mut img.pos.x, &mut changed);
+                num(ui, "위치 Y", &mut img.pos.y, &mut changed);
+                num(ui, "위치 Z", &mut img.pos.z, &mut changed);
+                // Width in drawing units; the height follows.
+                let mut width = img.u.length() * img.size[0];
+                let before = width;
+                ui.label("폭");
+                if ui.add(egui::DragValue::new(&mut width).speed(0.5).max_decimals(4).range(1e-6..=f64::MAX)).changed() && width != before && before > 0.0 {
+                    let k = width / before;
+                    img.u *= k;
+                    img.v *= k;
+                    changed = Some(9_002);
+                }
+                ui.end_row();
+                ro(ui, "높이", fmt(img.v.length() * img.size[1]));
+            }
+            Geom::Wipeout(pts) => {
+                ro(ui, "꼭짓점", pts.len().to_string());
             }
             Geom::XLine { base, dir, .. } => {
                 num(ui, "기준점 X", &mut base.x, &mut changed);
@@ -1161,7 +1211,7 @@ impl App {
         let vp = self.viewport.get_or_insert_with(|| Viewport::new(&rs.device));
         let key = (self.s.version, self.s.sel_version, ppp);
         if self.uploaded != key {
-            vp.upload(&rs.device, &self.s.doc, &self.s.cache, &self.s.sel, ppp);
+            vp.upload(&rs.device, &rs.queue, &self.s.doc, &self.s.cache, &self.s.sel, ppp);
             self.uploaded = key;
         }
 
@@ -1417,7 +1467,7 @@ impl App {
         }
         draw_axis_triad(&painter, rect, &self.camera);
         if let Some(be) = &self.s.block_edit
-            && let Some(q) = proj.to_screen(be.block.base)
+            && let Some(q) = proj.to_screen(be.base)
         {
             // The block's base point: where inserts put it.
             let c = to_pos(q);
@@ -1458,6 +1508,7 @@ impl App {
         let name = be.block.name.clone();
         let changed = self.s.block_edit_changed();
         let mut close: Option<bool> = None;
+        let mut base = false;
         egui::Area::new(egui::Id::unique("block_edit_bar"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.center_top() + vec2(0.0, 8.0))
@@ -1476,6 +1527,9 @@ impl App {
                                 ui.label(egui::RichText::new("· 변경됨").color(theme::TEXT_DIM));
                             }
                             ui.add_space(8.0);
+                            if ui.button("기준점").on_hover_text("블록의 기준점 바꾸기 (BASE). 기존 삽입은 제자리에 남습니다").clicked() {
+                                base = true;
+                            }
                             if ui.button("저장하고 닫기").on_hover_text("블록 정의를 바꾸고 모든 삽입에 반영 (BC)").clicked() {
                                 close = Some(true);
                             }
@@ -1487,6 +1541,9 @@ impl App {
             });
         if let Some(save) = close {
             self.s.end_block_edit(save);
+        }
+        if base {
+            self.run("BASE");
         }
     }
 
@@ -1627,6 +1684,9 @@ impl App {
                         ("블록 만들기 / 삽입 / 분해", "B · I · X"),
                         ("블록 편집 / 닫기", "BE · 블록 더블클릭 / BC"),
                         ("속성 정의", "ATT (태그, 프롬프트, 기본값, 위치)"),
+                        ("블록 기준점 바꾸기 (블록 편집기 안)", "BASE"),
+                        ("가림 영역", "WIPEOUT · WO (점을 찍고 Enter)"),
+                        ("이미지 붙이기", "IMAGEATTACH · IM (파일 → 삽입점 → 폭)"),
                         ("지우기", "E · Delete"),
                         ("3D 상자 / 돌출", "BOX · EXT"),
                         ("좌표 입력", "100,50  ·  @30,0  ·  @50<45"),

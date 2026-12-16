@@ -248,10 +248,20 @@ pub fn xline_ends(base: DVec3, dir: DVec3, ray: bool) -> (DVec3, DVec3) {
     (if ray { base } else { base - d }, base + d)
 }
 
+/// A polygon's points with the first repeated at the end.
+fn closed_ring(mut pts: Vec<DVec3>) -> Vec<DVec3> {
+    if let Some(&f) = pts.first() {
+        pts.push(f);
+    }
+    pts
+}
+
 /// Line strips that draw `g`.
 pub fn strips(g: &Geom) -> Vec<Vec<DVec3>> {
     match g {
         Geom::Point(_) => Vec::new(),
+        Geom::Image(img) => vec![closed_ring(img.outline())],
+        Geom::Wipeout(pts) => vec![closed_ring(pts.clone())],
         Geom::Line(a, b) => vec![vec![*a, *b]],
         Geom::XLine { base, dir, ray } => {
             let (a, b) = xline_ends(*base, *dir, *ray);
@@ -332,6 +342,7 @@ impl Prim {
 pub fn prims(g: &Geom) -> Vec<Prim> {
     match g {
         Geom::Point(_) => Vec::new(),
+        Geom::Image(_) | Geom::Wipeout(_) => strips(g).iter().flat_map(|s| s.windows(2).map(|w| Prim::Seg(w[0], w[1])).collect::<Vec<_>>()).collect(),
         Geom::Line(a, b) => vec![Prim::Seg(*a, *b)],
         Geom::XLine { base, dir, ray } => {
             let (a, b) = xline_ends(*base, *dir, *ray);
@@ -536,6 +547,8 @@ pub fn transform(g: &Geom, m: &DMat4) -> Geom {
     match g {
         Geom::Insert(ins) => Geom::Insert(Box::new(crate::block::transform(ins, m))),
         Geom::Point(p) => Geom::Point(tp(*p)),
+        Geom::Image(img) => Geom::Image(Box::new(crate::doc::Image { pos: tp(img.pos), u: lin * img.u, v: lin * img.v, ..(**img).clone() })),
+        Geom::Wipeout(pts) => Geom::Wipeout(pts.iter().map(|p| tp(*p)).collect()),
         Geom::XLine { base, dir, ray } => Geom::XLine { base: tp(*base), dir: (lin * *dir).normalize_or(*dir), ray: *ray },
         Geom::Line(a, b) => Geom::Line(tp(*a), tp(*b)),
         Geom::Mesh(faces) => Geom::Mesh(faces.iter().map(|f| MeshFace { pts: f.pts.map(tp), hidden: f.hidden }).collect()),
@@ -692,6 +705,9 @@ pub fn grips(g: &Geom) -> Vec<DVec3> {
         Geom::Line(a, b) => vec![*a, (*a + *b) * 0.5, *b],
         // The base point; turning it is the rotate command's job.
         Geom::XLine { base, .. } => vec![*base],
+        // The corner the picture hangs from, and the far corner that sizes it.
+        Geom::Image(img) => vec![img.pos, img.pos + img.u * img.size[0] + img.v * img.size[1]],
+        Geom::Wipeout(pts) => pts.clone(),
         Geom::Circle { center, radius, normal } => {
             let mut v = vec![*center];
             v.extend((0..4).map(|i| point_on_circle(*center, *radius, *normal, i as f64 * TAU / 4.0)));
@@ -729,6 +745,23 @@ pub fn apply_grip(g: &Geom, i: usize, p: DVec3) -> Geom {
     match &mut out {
         Geom::Point(q) => *q = p,
         Geom::XLine { base, .. } => *base = p,
+        Geom::Image(img) => match i {
+            0 => img.pos = p,
+            _ => {
+                // Resize, keeping the proportions and the lower-left corner.
+                let diag = img.u * img.size[0] + img.v * img.size[1];
+                let k = (p - img.pos).dot(diag) / diag.length_squared();
+                if k > 1e-9 {
+                    img.u *= k;
+                    img.v *= k;
+                }
+            }
+        },
+        Geom::Wipeout(pts) => {
+            if let Some(q) = pts.get_mut(i) {
+                *q = p;
+            }
+        }
         Geom::Line(a, b) => match i {
             0 => *a = p,
             2 => *b = p,
@@ -1029,6 +1062,17 @@ pub fn rect_corners(p1: DVec3, p2: DVec3, n: DVec3) -> [DVec3; 4] {
 }
 
 /// In-plane X/Y axes for a working plane: world-aligned where possible.
+/// Normal of a polygon's plane (Newell's method); Z for a degenerate one.
+pub fn polygon_normal(pts: &[DVec3]) -> DVec3 {
+    let mut n = DVec3::ZERO;
+    for (i, a) in pts.iter().enumerate() {
+        let b = pts[(i + 1) % pts.len()];
+        n += DVec3::new((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y));
+    }
+    // Flat drawings stay in the XY plane whichever way round they go.
+    if n.length() < 1e-12 || (n.z < 0.0 && n.x.abs() < 1e-9 && n.y.abs() < 1e-9) { DVec3::Z } else { n.normalize() }
+}
+
 pub fn plane_axes(n: DVec3) -> (DVec3, DVec3) {
     let n = n.normalize_or(DVec3::Z);
     if n.z.abs() > 0.999 {

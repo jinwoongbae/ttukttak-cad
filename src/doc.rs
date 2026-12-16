@@ -337,6 +337,62 @@ pub enum Geom {
     /// A construction line through `base` along `dir` (unit length),
     /// endless both ways, or one way from `base` for a ray.
     XLine { base: DVec3, dir: DVec3, ray: bool },
+    /// A raster picture linked from a file (DXF IMAGE).
+    Image(Box<Image>),
+    /// An area painted in the background colour, hiding what was drawn
+    /// before it (DXF WIPEOUT). A closed polygon, without its first point
+    /// repeated.
+    Wipeout(Vec<DVec3>),
+}
+
+/// A linked raster image. The picture is not stored in the drawing, only
+/// where its file is and where it lies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    /// The file as the drawing names it; found next to the drawing too.
+    pub path: String,
+    /// Lower-left corner of the picture.
+    pub pos: DVec3,
+    /// One pixel along the picture's width, and one pixel up it.
+    pub u: DVec3,
+    pub v: DVec3,
+    /// Width and height in pixels.
+    pub size: [f64; 2],
+    /// Shown part, a polygon in pixel coordinates (DXF: from the top-left
+    /// pixel's centre, y down); `None` = all of it.
+    pub clip: Option<Vec<glam::DVec2>>,
+}
+
+impl Image {
+    /// A point given in pixel coordinates, in the drawing.
+    pub fn at(&self, p: glam::DVec2) -> DVec3 {
+        self.pos + self.u * (p.x + 0.5) + self.v * (self.size[1] - p.y - 0.5)
+    }
+    /// The shown outline in pixel coordinates, as a polygon.
+    pub fn clip_pixels(&self) -> Vec<glam::DVec2> {
+        use glam::DVec2;
+        let (w, h) = (self.size[0], self.size[1]);
+        let rect = |a: DVec2, b: DVec2| vec![DVec2::new(a.x, a.y), DVec2::new(b.x, a.y), DVec2::new(b.x, b.y), DVec2::new(a.x, b.y)];
+        match &self.clip {
+            Some(c) if c.len() == 2 => rect(c[0].min(c[1]), c[0].max(c[1])),
+            Some(c) if c.len() >= 3 => {
+                let mut c = c.clone();
+                if c.len() > 3 && c.first() == c.last() {
+                    c.pop();
+                }
+                c
+            }
+            _ => rect(DVec2::splat(-0.5), DVec2::new(w - 0.5, h - 0.5)),
+        }
+    }
+    /// The shown outline in the drawing.
+    pub fn outline(&self) -> Vec<DVec3> {
+        self.clip_pixels().into_iter().map(|p| self.at(p)).collect()
+    }
+    /// Texture coordinates (0..1, from the top-left) of a pixel point.
+    pub fn uv(&self, p: glam::DVec2) -> [f32; 2] {
+        [((p.x + 0.5) / self.size[0]) as f32, ((p.y + 0.5) / self.size[1]) as f32]
+    }
 }
 
 /// A named group of entities, placed by inserts. Shared: changing a
@@ -437,6 +493,8 @@ impl Geom {
             Geom::AttDef(_) => "속성 정의",
             Geom::XLine { ray: false, .. } => "구성선",
             Geom::XLine { ray: true, .. } => "광선",
+            Geom::Image(_) => "이미지",
+            Geom::Wipeout(_) => "가림 영역",
         }
     }
 }
@@ -474,6 +532,11 @@ pub struct Document {
     pub linetypes: Vec<Linetype>,
     /// Drawing-wide linetype scale ($LTSCALE).
     pub ltscale: f64,
+    /// Folder of the drawing file, where linked images are also looked for.
+    pub folder: Option<std::path::PathBuf>,
+    /// Whether wipeouts and images show their outline.
+    pub wipeout_frame: bool,
+    pub image_frame: bool,
 }
 
 impl Default for Document {
@@ -488,6 +551,9 @@ impl Default for Document {
             blocks: Vec::new(),
             linetypes: Vec::new(),
             ltscale: 1.0,
+            folder: None,
+            wipeout_frame: true,
+            image_frame: true,
         }
     }
 }

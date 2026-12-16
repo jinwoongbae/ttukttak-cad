@@ -159,7 +159,7 @@ fn render_png(s: &session::Session, view: camera::StdView, w: u32, h: u32, outpu
         cam.fit(lo, hi, w as f64 / h as f64);
     }
     let mut vp = render::Viewport::new(&device);
-    vp.upload(&device, &s.doc, &s.cache, &s.sel, 1.0);
+    vp.upload(&device, &queue, &s.doc, &s.cache, &s.sel, 1.0);
     vp.render(&device, &queue, &cam, [w, h], 1.0, true, &[]);
     let (w, h, px) = vp.read_pixels(&device, &queue).ok_or("읽기 실패")?;
 

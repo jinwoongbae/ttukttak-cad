@@ -149,10 +149,21 @@ pub fn uses(b: &Block, target: &Arc<Block>) -> bool {
 /// Puts `new` in place of block `old` everywhere: in the block table, in
 /// every insert, and in the blocks that nest it (which become new blocks
 /// themselves). Inserts of it get their attributes synced when `sync`.
+///
+/// When the new block has another base point, inserts of it move by the
+/// difference, so what they show stays where it was.
 pub fn replace(doc: &mut Document, old: &Arc<Block>, new: Arc<Block>, sync: bool) {
     let mut done: HashMap<*const Block, Arc<Block>> = HashMap::new();
+    let shift = new.base - old.base;
     done.insert(Arc::as_ptr(old), new);
-    fn swap(b: &Arc<Block>, done: &mut HashMap<*const Block, Arc<Block>>) -> Arc<Block> {
+    let old_ptr = Arc::as_ptr(old);
+    // An insert of the old block, moved to keep its contents in place.
+    let keep_in_place = move |i: &mut Insert| {
+        if Arc::as_ptr(&i.block) == old_ptr && shift != DVec3::ZERO {
+            i.pos += i.matrix().transform_vector3(shift);
+        }
+    };
+    fn swap(b: &Arc<Block>, done: &mut HashMap<*const Block, Arc<Block>>, keep: &dyn Fn(&mut Insert)) -> Arc<Block> {
         if let Some(n) = done.get(&Arc::as_ptr(b)) {
             return n.clone();
         }
@@ -163,8 +174,9 @@ pub fn replace(doc: &mut Document, old: &Arc<Block>, new: Arc<Block>, sync: bool
             .map(|e| {
                 let mut e = e.clone();
                 if let Geom::Insert(i) = &mut e.geom {
-                    let nb = swap(&i.block, done);
+                    let nb = swap(&i.block, done, keep);
                     if !Arc::ptr_eq(&nb, &i.block) {
+                        keep(i);
                         i.block = nb;
                         changed = true;
                     }
@@ -176,14 +188,14 @@ pub fn replace(doc: &mut Document, old: &Arc<Block>, new: Arc<Block>, sync: bool
         done.insert(Arc::as_ptr(b), out.clone());
         out
     }
-    let old_ptr = Arc::as_ptr(old);
     for b in &mut doc.blocks {
-        *b = swap(b, &mut done);
+        *b = swap(b, &mut done, &keep_in_place);
     }
     for e in &mut doc.entities {
         if let Geom::Insert(i) = &mut e.geom {
             let was = Arc::as_ptr(&i.block);
-            i.block = swap(&i.block, &mut done);
+            keep_in_place(i);
+            i.block = swap(&i.block, &mut done, &keep_in_place);
             if sync && was == old_ptr {
                 sync_attribs_since(i, Some(old));
             }

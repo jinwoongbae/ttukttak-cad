@@ -277,11 +277,13 @@ pub fn write_r12(doc: &Document) -> Vec<u8> {
                     o.g(74, t.valign);
                 }
             }
-            Geom::Ellipse(_) | Geom::Spline(_) => {
-                // R12 has neither: a 3D polyline through the curve.
+            Geom::Ellipse(_) | Geom::Spline(_) | Geom::Image(_) | Geom::Wipeout(_) => {
+                // R12 has neither: a 3D polyline through the curve. Images
+                // and wipeouts keep only their outline.
                 let closed = match &e.geom {
                     Geom::Ellipse(el) => el.is_closed(),
                     Geom::Spline(sp) => sp.closed,
+                    Geom::Image(_) | Geom::Wipeout(_) => true,
                     _ => false,
                 };
                 let mut pts = crate::geom::strips(&e.geom).into_iter().next().unwrap_or_default();

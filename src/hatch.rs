@@ -151,7 +151,7 @@ pub fn layout(h: &Hatch) -> Layout {
 }
 
 /// Even-odd fill of 2D loops.
-fn fill(loops: &[Vec<DVec2>]) -> Vec<[DVec2; 3]> {
+pub(crate) fn fill(loops: &[Vec<DVec2>]) -> Vec<[DVec2; 3]> {
     use lyon_tessellation::math::point;
     use lyon_tessellation::{BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers};
     // Tessellate near the origin for f32 precision.

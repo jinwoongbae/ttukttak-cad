@@ -35,6 +35,13 @@ pub fn converter() -> Option<PathBuf> {
 
 /// Reads any drawing file: DXF directly, DWG through the converter.
 pub fn load_path(path: &Path) -> Result<(Document, LoadReport), String> {
+    let (mut doc, report) = load_file(path)?;
+    // Linked images are also looked for next to the drawing.
+    doc.folder = path.parent().map(Path::to_path_buf);
+    Ok((doc, report))
+}
+
+fn load_file(path: &Path) -> Result<(Document, LoadReport), String> {
     if !is_dwg(path) {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         return crate::dxf::load(&bytes);

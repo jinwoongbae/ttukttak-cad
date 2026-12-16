@@ -19,6 +19,45 @@ pub struct GeomCache {
     /// Lines as drawn, where a linetype breaks them into dashes; `None`
     /// draws `strips` (which picking and snapping always use).
     pub drawn: Vec<Option<Vec<Vec<DVec3>>>>,
+    /// Wipeouts and images: painted over everything drawn before them.
+    pub covers: Vec<Option<Cover>>,
+}
+
+/// An area painted over what was drawn before it.
+#[derive(Clone)]
+pub enum Cover {
+    /// Background colour.
+    Wipe(Vec<[DVec3; 3]>),
+    /// A picture from a file, as triangles with texture coordinates.
+    Picture { path: String, tris: Vec<[(DVec3, [f32; 2]); 3]> },
+}
+
+/// The cover of a wipeout or image.
+pub fn cover(g: &Geom) -> Option<Cover> {
+    match g {
+        Geom::Wipeout(pts) => {
+            let n = crate::geom::polygon_normal(pts);
+            let (ax, ay) = geom::plane_axes(n);
+            let o = *pts.first()?;
+            let flat: Vec<DVec2> = pts.iter().map(|p| DVec2::new((*p - o).dot(ax), (*p - o).dot(ay))).collect();
+            let back = |q: DVec2| o + ax * q.x + ay * q.y;
+            Some(Cover::Wipe(crate::hatch::fill(&[flat]).into_iter().map(|t| t.map(back)).collect()))
+        }
+        Geom::Image(img) => {
+            let tris = crate::hatch::fill(&[img.clip_pixels()]).into_iter().map(|t| t.map(|q| (img.at(q), img.uv(q)))).collect();
+            Some(Cover::Picture { path: img.path.clone(), tris })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a geometry's outline is drawn, by the drawing's frame settings.
+fn frame_shown(doc: &Document, g: &Geom) -> bool {
+    match g {
+        Geom::Wipeout(_) => doc.wipeout_frame,
+        Geom::Image(_) => doc.image_frame,
+        _ => true,
+    }
 }
 
 /// One piece of an insert: a range of its strips and fills.
@@ -29,6 +68,7 @@ pub struct Part {
     pub drawn: std::ops::Range<usize>,
     pub layer: usize,
     pub color: crate::doc::EntColor,
+    pub cover: Option<Cover>,
 }
 
 /// Lines, filled triangles and pick areas of one geometry.
@@ -54,6 +94,11 @@ fn shape(g: &Geom) -> Shape {
         Geom::Hatch(h) => {
             let l = crate::hatch::layout(h);
             (l.strokes, l.tris, h.loops.clone())
+        }
+        g @ (Geom::Image(_) | Geom::Wipeout(_)) => {
+            let s = geom::strips(g);
+            let r = s.clone();
+            (s, Vec::new(), r)
         }
         g => (geom::strips(g), Vec::new(), Vec::new()),
     }
@@ -100,9 +145,20 @@ impl GeomCache {
                         } else {
                             doc.pattern(&leaf.linetype, layer)
                         };
-                        let (d, dashed_any) = dashed(&s, pattern, doc.ltscale * e.ltscale * leaf.ltscale);
+                        let (mut d, mut dashed_any) = dashed(&s, pattern, doc.ltscale * e.ltscale * leaf.ltscale);
+                        if !frame_shown(doc, &leaf.geom) {
+                            d.clear();
+                            dashed_any = true;
+                        }
                         any_dash |= dashed_any;
-                        parts.push(Part { strips: strips.len()..strips.len() + s.len(), fills: fills.len()..fills.len() + f.len(), drawn: drawn.len()..drawn.len() + d.len(), layer, color });
+                        parts.push(Part {
+                            strips: strips.len()..strips.len() + s.len(),
+                            fills: fills.len()..fills.len() + f.len(),
+                            drawn: drawn.len()..drawn.len() + d.len(),
+                            layer,
+                            color,
+                            cover: cover(&leaf.geom),
+                        });
                         drawn.extend(d);
                         strips.extend(s);
                         fills.extend(f);
@@ -114,6 +170,13 @@ impl GeomCache {
                 g @ (Geom::Text(_) | Geom::AttDef(_) | Geom::Dim(_) | Geom::Hatch(_)) => {
                     let (s, f, r) = shape(g);
                     (s, f, r, Vec::new())
+                }
+                g @ (Geom::Image(_) | Geom::Wipeout(_)) => {
+                    let (s, f, r) = shape(g);
+                    if !frame_shown(doc, g) {
+                        any_dash = true;
+                    }
+                    (s, f, r, geom::prims(g))
                 }
                 g => {
                     let s = geom::strips(g);
@@ -128,6 +191,7 @@ impl GeomCache {
                 }
             };
             c.drawn.push(any_dash.then_some(drawn));
+            c.covers.push(cover(&e.geom));
             c.strips.push(strips);
             c.fills.push(fills);
             c.regions.push(regions);

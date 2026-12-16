@@ -5,7 +5,7 @@
 
 use crate::doc::{Color, Document, EntColor, Entity, Geom, Layer, MeshFace, PolyVertex, Rgb, Text, TextStyle, ocs_axes};
 use crate::geom;
-use glam::{DMat4, DVec3};
+use glam::{DMat4, DVec2, DVec3};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -174,6 +174,7 @@ fn build(pairs: &[Pair], report: &mut LoadReport) -> Document {
     doc.layer_index("0");
     let mut raw_blocks: HashMap<String, Block> = HashMap::new();
     let mut entities: Vec<RawEnt> = Vec::new();
+    let mut image_files: HashMap<String, String> = HashMap::new();
 
     // Walk sections.
     let mut i = 0;
@@ -198,6 +199,21 @@ fn build(pairs: &[Pair], report: &mut LoadReport) -> Document {
                 }
                 "BLOCKS" => read_blocks(body, &mut raw_blocks),
                 "ENTITIES" => entities = split_entities(body),
+                "OBJECTS" => {
+                    for o in split_entities(body) {
+                        match o.kind.as_str() {
+                            "IMAGEDEF" => {
+                                if let (Some(h), Some(path)) = (o.s(5), o.s(1)) {
+                                    image_files.insert(h.trim().to_uppercase(), path.to_string());
+                                }
+                            }
+                            // Whether outlines show (frames).
+                            "WIPEOUTVARIABLES" => doc.wipeout_frame = o.i(70, 1) != 0,
+                            "RASTERVARIABLES" => doc.image_frame = o.i(70, 1) != 0,
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             }
             i = end + 1;
@@ -206,7 +222,7 @@ fn build(pairs: &[Pair], report: &mut LoadReport) -> Document {
         }
     }
 
-    let blocks = Blocks { raw: raw_blocks, built: RefCell::new(HashMap::new()), building: RefCell::new(HashSet::new()) };
+    let blocks = Blocks { raw: raw_blocks, built: RefCell::new(HashMap::new()), building: RefCell::new(HashSet::new()), image_files };
     let ctx = InsertCtx { m: DMat4::IDENTITY, layer: None, color: EntColor::ByLayer};
     emit_all(&entities, &blocks, &ctx, &mut doc, report);
     // Named blocks nothing inserts are kept too (a block library).
@@ -225,6 +241,8 @@ struct Blocks {
     built: RefCell<HashMap<String, Arc<crate::doc::Block>>>,
     /// Blocks being built just now: one inserting itself stops here.
     building: RefCell<HashSet<String>>,
+    /// IMAGEDEF handle → linked file.
+    image_files: HashMap<String, String>,
 }
 
 impl Blocks {
@@ -791,6 +809,30 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
             }
         }
         "POINT" => push(doc, e, ctx, Geom::Point(e.v3(10))),
+        "IMAGE" | "WIPEOUT" => {
+            let size = [e.f(13, 1.0).max(1e-9), e.f(23, 1.0).max(1e-9)];
+            let clip_on = e.kind == "WIPEOUT" || (e.i(280, 0) != 0 && e.i(70, 0) & 4 != 0);
+            let pts: Vec<DVec2> = e.pairs.iter().filter(|p| p.code == 14).zip(e.pairs.iter().filter(|p| p.code == 24)).map(|(x, y)| DVec2::new(x.f(), y.f())).collect();
+            let img = crate::doc::Image {
+                path: e.s(340).and_then(|h| blocks.image_files.get(&h.trim().to_uppercase())).cloned().unwrap_or_default(),
+                pos: e.v3(10),
+                u: e.v3(11),
+                v: e.v3(12),
+                size,
+                clip: (clip_on && pts.len() >= 2).then_some(pts),
+            };
+            if e.kind == "WIPEOUT" {
+                let mut outline = img.outline();
+                if outline.len() > 3 && outline.first().zip(outline.last()).is_some_and(|(a, b)| a.distance(*b) < 1e-9) {
+                    outline.pop();
+                }
+                if outline.len() >= 3 {
+                    push(doc, e, ctx, Geom::Wipeout(outline));
+                }
+            } else {
+                push(doc, e, ctx, Geom::Image(Box::new(img)));
+            }
+        }
         "CIRCLE" => {
             let n = e.normal();
             push(doc, e, ctx, Geom::Circle { center: ocs_to_wcs(e.v3(10), n), radius: e.f(40, 0.0), normal: n });

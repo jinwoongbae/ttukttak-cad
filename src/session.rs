@@ -14,6 +14,8 @@ use std::sync::Arc;
 /// are the document being edited.
 pub struct BlockEdit {
     pub block: Arc<crate::doc::Block>,
+    /// Base point the block will have (BASE changes it).
+    pub base: DVec3,
     outer: Document,
     undo: Vec<Document>,
     redo: Vec<Document>,
@@ -91,6 +93,9 @@ impl Session {
         self.block_edit = None;
         self.doc = doc;
         self.doc.text_height = self.doc.suggested_text_height();
+        if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
+            self.doc.folder = Some(dir.to_path_buf());
+        }
         self.path = path;
         self.undo.clear();
         self.redo.clear();
@@ -262,6 +267,7 @@ impl Session {
         let outer = std::mem::replace(&mut self.doc, work);
         self.block_edit = Some(BlockEdit {
             block: block.clone(),
+            base: block.base,
             outer,
             undo: std::mem::take(&mut self.undo),
             redo: std::mem::take(&mut self.redo),
@@ -280,7 +286,7 @@ impl Session {
 
     /// Whether the block editor has changes not yet put into the block.
     pub fn block_edit_changed(&self) -> bool {
-        self.block_edit.as_ref().is_some_and(|b| b.opened_at != self.version)
+        self.block_edit.as_ref().is_some_and(|b| b.opened_at != self.version || b.base != b.block.base)
     }
 
     /// Leaves the block editor, writing the contents back into the block
@@ -301,7 +307,7 @@ impl Session {
             return true;
         }
         let old = be.block.clone();
-        let new = Arc::new(crate::doc::Block { name: old.name.clone(), base: old.base, ents: self.doc.entities.clone() });
+        let new = Arc::new(crate::doc::Block { name: old.name.clone(), base: be.base, ents: self.doc.entities.clone() });
         if crate::block::uses(&new, &old) {
             self.block_edit = Some(be);
             self.error("블록 안에 그 블록 자신을 넣을 수는 없습니다. 해당 삽입을 지운 뒤 닫으세요.");
@@ -451,6 +457,16 @@ impl Session {
             Step::CloseBlock(save) => {
                 self.cmd = None;
                 self.end_block_edit(save);
+            }
+            Step::SetBase(p) => {
+                self.cmd = None;
+                match &mut self.block_edit {
+                    Some(be) => {
+                        be.base = p;
+                        self.info(format!("기준점을 {:.4}, {:.4} 으로 바꿉니다. 블록을 저장하면 반영되고, 기존 삽입은 제자리에 남습니다.", p.x, p.y));
+                    }
+                    None => self.error("기준점 바꾸기(BASE)는 블록 편집기 안에서 씁니다."),
+                }
             }
             Step::Commit(ops, keep) => {
                 self.apply(ops);
@@ -723,6 +739,71 @@ mod tests {
         run(&mut s, &["BC", "Y"]);
         assert!(s.block_edit.is_some(), "refused, still editing");
         s.end_block_edit(false);
+    }
+
+    #[test]
+    fn a_new_base_point_keeps_inserts_in_place() {
+        let mut s = Session::default();
+        let world = |s: &Session, i: usize| geom::strips(&s.doc.entities[i].geom).concat();
+        run(&mut s, &["L", "0,0", "10,0", ""]);
+        s.select_all();
+        run(&mut s, &["B", "막대", "0,0"]);
+        run(&mut s, &["I", "막대", "S", "2", "R", "90", "100,0"]);
+        // A block holding an insert of it, placed too.
+        s.clear_selection();
+        s.select([1], false);
+        run(&mut s, &["B", "묶음", "100,0", "I", "묶음", "200,50"]);
+        let before: Vec<Vec<DVec3>> = (0..s.doc.entities.len()).map(|i| world(&s, i)).collect();
+
+        run(&mut s, &["BE", "막대", "BASE", "10,0"]);
+        assert!(s.block_edit_changed(), "a new base alone is a change");
+        run(&mut s, &["BC", ""]);
+        let bar = s.doc.blocks.iter().find(|b| b.name == "막대").unwrap();
+        assert_eq!(bar.base, DVec3::new(10.0, 0.0, 0.0));
+        for (i, was) in before.iter().enumerate() {
+            let now = world(&s, i);
+            assert_eq!(now.len(), was.len());
+            for (a, b) in now.iter().zip(was) {
+                assert!(a.distance(*b) < 1e-9, "entity {i}: {a} vs {b}");
+            }
+        }
+        // The insert's point is now the line's far end.
+        let Geom::Insert(ins) = &s.doc.entities[0].geom else { panic!() };
+        assert!(ins.pos.distance(DVec3::new(10.0, 0.0, 0.0)) < 1e-9, "{}", ins.pos);
+        // Outside the block editor BASE only explains itself.
+        run(&mut s, &["BASE", "0,0"]);
+        assert!(s.log.last().is_some_and(|(k, _)| *k == LogKind::Error));
+    }
+
+    #[test]
+    fn draws_wipeouts_and_places_images() {
+        let mut s = Session::default();
+        run(&mut s, &["WIPEOUT", "0,0", "10,0", ""]);
+        assert!(s.cmd.is_some(), "two points are not an area");
+        run(&mut s, &["10,10", "0,10", ""]);
+        let Geom::Wipeout(pts) = &s.doc.entities[0].geom else { panic!() };
+        assert_eq!(pts.len(), 4);
+        assert!(s.cache.covers[0].is_some());
+
+        let dir = std::env::temp_dir().join(format!("ttukttak-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("그림 1.png");
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255])).save(&file).unwrap();
+        run(&mut s, &["IMAGE"]);
+        assert!(s.wants_text());
+        s.submit(&format!("\"{}\"", file.display()));
+        run(&mut s, &["5,5", "80"]);
+        let Geom::Image(img) = &s.doc.entities[1].geom else { panic!() };
+        assert_eq!(img.size, [40.0, 20.0]);
+        assert!((img.u.length() - 2.0).abs() < 1e-12, "80 wide over 40 pixels");
+        let (lo, hi) = crate::doc::geom_bounds(&s.doc.entities[1].geom).unwrap();
+        assert!(lo.distance(DVec3::new(5.0, 5.0, 0.0)) < 1e-9 && hi.distance(DVec3::new(85.0, 45.0, 0.0)) < 1e-9);
+        assert!(std::path::Path::new(&img.path).is_file());
+        // Unreadable files are refused, and the command waits for another.
+        run(&mut s, &["IMAGE", "없는 파일.png"]);
+        assert!(s.cmd.is_some());
+        s.cancel();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -11,7 +11,8 @@ use crate::pick::GeomCache;
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
 use glam::{DMat4, DVec3};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use wgpu::util::DeviceExt;
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -51,6 +52,26 @@ struct TriVertex {
     pos: [f32; 3],
     color: [f32; 3],
     normal: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ImgVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+}
+
+/// What is drawn, in drawing order: runs of ordinary geometry, and the
+/// wipeouts and images that cover whatever came before them.
+enum Seg {
+    Scene { lines: Range<u32>, tris: Range<u32> },
+    Wipe(Range<u32>),
+    Picture { verts: Range<u32>, tex: String },
+}
+
+/// A loaded picture, ready to sample.
+struct Tex {
+    bind: wgpu::BindGroup,
 }
 
 #[repr(C)]
@@ -126,6 +147,27 @@ fn vs_tri(@location(0) pos: vec3<f32>, @location(1) color: vec3<f32>, @location(
     return o;
 }
 
+struct IOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(1) @binding(0) var pic: texture_2d<f32>;
+@group(1) @binding(1) var pic_sampler: sampler;
+
+@vertex
+fn vs_img(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>) -> IOut {
+    var o: IOut;
+    o.pos = u.view_proj * vec4<f32>(pos, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+@fragment
+fn fs_img(i: IOut) -> @location(0) vec4<f32> {
+    return textureSample(pic, pic_sampler, i.uv);
+}
+
 @fragment
 fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
     // Text glyphs carry no normal: flat, unlit colour.
@@ -162,6 +204,15 @@ pub struct Viewport {
     line_pipe: wgpu::RenderPipeline,
     overlay_pipe: wgpu::RenderPipeline,
     tri_pipe: wgpu::RenderPipeline,
+    /// Wipeouts: background-coloured faces over everything before them.
+    cover_pipe: wgpu::RenderPipeline,
+    img_pipe: wgpu::RenderPipeline,
+    tex_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Pictures by file, loaded once; `None` when the file can't be read.
+    textures: HashMap<String, Option<Tex>>,
+    imgs: Option<(wgpu::Buffer, u32)>,
+    segs: Vec<Seg>,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     lines: Option<(wgpu::Buffer, u32)>,
@@ -206,7 +257,37 @@ impl Viewport {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() }],
         });
 
+        let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("picture bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let img_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("picture layout"),
+            bind_group_layouts: &[Some(&bgl), Some(&tex_bgl)],
+            immediate_size: 0,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("picture sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let line_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32];
+        let img_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2];
+        let img_vlayout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ImgVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &img_attrs,
+        };
         let tri_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
         let line_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineInst>() as u64,
@@ -218,10 +299,12 @@ impl Viewport {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &tri_attrs,
         };
-        let make = |label, vs, fs, vlayout: wgpu::VertexBufferLayout, depth_test: bool, bias: i32, blend: bool| {
+        // `cover`: drawn over what is there (depth always passes) and sets
+        // the depth, so later lines in the same plane still show.
+        let make_with = |label, layout: &wgpu::PipelineLayout, vs, fs, vlayout: wgpu::VertexBufferLayout, depth_test: bool, cover: bool, bias: i32, blend: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some(vs),
@@ -231,8 +314,8 @@ impl Viewport {
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_test),
-                    depth_compare: Some(if depth_test { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always }),
+                    depth_write_enabled: Some(depth_test || cover),
+                    depth_compare: Some(if depth_test && !cover { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always }),
                     stencil: Default::default(),
                     // Faces sit slightly behind their edges.
                     bias: wgpu::DepthBiasState { constant: bias, slope_scale: bias as f32 * 0.5, clamp: 0.0 },
@@ -252,14 +335,24 @@ impl Viewport {
                 cache: None,
             })
         };
+        let make = |label, vs, fs, vlayout, depth_test, bias, blend| make_with(label, &layout, vs, fs, vlayout, depth_test, false, bias, blend);
         let line_pipe = make("lines", "vs_line", "fs_line", line_layout.clone(), true, 0, true);
         let overlay_pipe = make("overlay lines", "vs_line", "fs_line", line_layout, false, 0, true);
-        let tri_pipe = make("faces", "vs_tri", "fs_tri", tri_layout, true, 3, false);
+        let tri_pipe = make("faces", "vs_tri", "fs_tri", tri_layout.clone(), true, 3, false);
+        let cover_pipe = make_with("wipeouts", &layout, "vs_tri", "fs_tri", tri_layout, true, true, 12, false);
+        let img_pipe = make_with("pictures", &img_layout, "vs_img", "fs_img", img_vlayout, true, true, 12, true);
 
         Viewport {
             line_pipe,
             overlay_pipe,
             tri_pipe,
+            cover_pipe,
+            img_pipe,
+            tex_bgl,
+            sampler,
+            textures: HashMap::new(),
+            imgs: None,
+            segs: Vec::new(),
             uniform_buf,
             bind_group,
             lines: None,
@@ -271,20 +364,53 @@ impl Viewport {
     }
 
     /// Re-upload geometry after the document, selection or DPI changed.
-    pub fn upload(&mut self, device: &wgpu::Device, doc: &Document, cache: &GeomCache, sel: &BTreeSet<usize>, ppp: f32) {
+    pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, doc: &Document, cache: &GeomCache, sel: &BTreeSet<usize>, ppp: f32) {
         let (lo, hi) = doc.bounds().unwrap_or((DVec3::ZERO, DVec3::ZERO));
         self.origin = ((lo + hi) * 0.5).round();
         self.scene_radius = ((hi - lo).length() * 0.5).max(1.0);
         let o = self.origin;
         let rel = |p: DVec3| (p - o).as_vec3().to_array();
 
+        let mark = self.scene_radius * 0.006;
         let mut lines: Vec<LineInst> = Vec::new();
         let mut tris: Vec<TriVertex> = Vec::new();
-        let mark = self.scene_radius * 0.006;
+        let mut imgs: Vec<ImgVertex> = Vec::new();
+        let mut segs: Vec<Seg> = Vec::new();
+        // Start of the run of ordinary geometry not yet in `segs`.
+        let mut run = (0u32, 0u32);
+        let bg = lin(BACKGROUND);
+        let mut covered = |c: &crate::pick::Cover, lines: &Vec<LineInst>, tris: &mut Vec<TriVertex>, segs: &mut Vec<Seg>, run: &mut (u32, u32)| {
+            let (l, t) = (lines.len() as u32, tris.len() as u32);
+            if l > run.0 || t > run.1 {
+                segs.push(Seg::Scene { lines: run.0..l, tris: run.1..t });
+            }
+            match c {
+                crate::pick::Cover::Wipe(ts) => {
+                    for p in ts.iter().flatten() {
+                        tris.push(TriVertex { pos: rel(*p), color: bg, normal: [0.0; 3] });
+                    }
+                    segs.push(Seg::Wipe(t..tris.len() as u32));
+                }
+                crate::pick::Cover::Picture { path, tris: ts } => {
+                    let key = self.texture(device, queue, doc, path);
+                    if let Some(key) = key {
+                        let start = imgs.len() as u32;
+                        for (p, uv) in ts.iter().flatten() {
+                            imgs.push(ImgVertex { pos: rel(*p), uv: *uv });
+                        }
+                        segs.push(Seg::Picture { verts: start..imgs.len() as u32, tex: key });
+                    }
+                }
+            }
+            *run = (lines.len() as u32, tris.len() as u32);
+        };
         let accent = lin4([ACCENT[0], ACCENT[1], ACCENT[2], 1.0]);
         for (i, e) in doc.entities.iter().enumerate() {
             if !doc.is_visible(i) {
                 continue;
+            }
+            if let Some(c) = &cache.covers[i] {
+                covered(c, &lines, &mut tris, &mut segs, &mut run);
             }
             let selected = sel.contains(&i);
             let base = lin(doc.resolve_color(e).to_f32());
@@ -296,7 +422,8 @@ impl Viewport {
                 }
             }
             let parts = &cache.parts[i];
-            let drawn = cache.drawn[i].as_ref();
+            // A selected wipeout or image shows its outline even with frames off.
+            let drawn = if selected && matches!(e.geom, Geom::Image(_) | Geom::Wipeout(_)) { None } else { cache.drawn[i].as_ref() };
             if parts.is_empty() {
                 for strip in drawn.unwrap_or(&cache.strips[i]) {
                     for w in strip.windows(2) {
@@ -326,6 +453,9 @@ impl Viewport {
                 if !doc.layers.get(part.layer).is_some_and(|l| l.visible) {
                     continue;
                 }
+                if let Some(c) = &part.cover {
+                    covered(c, &lines, &mut tris, &mut segs, &mut run);
+                }
                 let pc = lin(doc.resolve_color(&crate::doc::Entity::new(part.layer, part.color, Geom::Point(DVec3::ZERO))).to_f32());
                 let lc = if selected { accent } else { [pc[0], pc[1], pc[2], 1.0] };
                 let strips = match drawn {
@@ -351,8 +481,52 @@ impl Viewport {
                 }
             }
         }
+        let (l, t) = (lines.len() as u32, tris.len() as u32);
+        if l > run.0 || t > run.1 {
+            segs.push(Seg::Scene { lines: run.0..l, tris: run.1..t });
+        }
+        self.segs = segs;
         self.lines = upload_buf(device, &lines, "scene lines");
         self.tris = upload_buf(device, &tris, "scene faces");
+        self.imgs = upload_buf(device, &imgs, "pictures");
+    }
+
+    /// The picture a drawing links as `path`, loaded on first use. Looked
+    /// for as written, then next to the drawing. Returns its cache key.
+    fn texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, doc: &Document, path: &str) -> Option<String> {
+        let found = find_image(doc, path)?;
+        let key = found.to_string_lossy().into_owned();
+        if !self.textures.contains_key(&key) {
+            let tex = load_picture(&found, device.limits().max_texture_dimension_2d).map(|img| {
+                let (w, h) = img.dimensions();
+                let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("picture"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    img.as_raw(),
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+                    size,
+                );
+                let view = texture.create_view(&Default::default());
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("picture bg"),
+                    layout: &self.tex_bgl,
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
+                });
+                Tex { bind }
+            });
+            self.textures.insert(key.clone(), tex);
+        }
+        self.textures[&key].as_ref().map(|_| key)
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
@@ -455,12 +629,42 @@ impl Viewport {
                 }
             };
             draw_lines(&mut pass, &self.overlay_pipe, &grid_buf);
-            if let Some((buf, n)) = &self.tris {
-                pass.set_pipeline(&self.tri_pipe);
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*n, 0..1);
+            // In drawing order: each wipeout or picture covers what came before.
+            for seg in &self.segs {
+                match seg {
+                    Seg::Scene { lines, tris } => {
+                        if let Some((buf, _)) = &self.tris
+                            && !tris.is_empty()
+                        {
+                            pass.set_pipeline(&self.tri_pipe);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(tris.clone(), 0..1);
+                        }
+                        if let Some((buf, _)) = &self.lines
+                            && !lines.is_empty()
+                        {
+                            pass.set_pipeline(&self.line_pipe);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(0..6, lines.clone());
+                        }
+                    }
+                    Seg::Wipe(tris) => {
+                        if let Some((buf, _)) = &self.tris {
+                            pass.set_pipeline(&self.cover_pipe);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(tris.clone(), 0..1);
+                        }
+                    }
+                    Seg::Picture { verts, tex } => {
+                        if let (Some((buf, _)), Some(Some(t))) = (&self.imgs, self.textures.get(tex)) {
+                            pass.set_pipeline(&self.img_pipe);
+                            pass.set_bind_group(1, &t.bind, &[]);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(verts.clone(), 0..1);
+                        }
+                    }
+                }
             }
-            draw_lines(&mut pass, &self.line_pipe, &self.lines);
             draw_lines(&mut pass, &self.overlay_pipe, &top_buf);
         }
         queue.submit([enc.finish()]);
@@ -501,6 +705,32 @@ impl Viewport {
         }
         Some((w, h, out))
     }
+}
+
+/// Where a linked image's file is: as written, beside the drawing under
+/// the same relative path, or beside it by file name alone.
+pub fn find_image(doc: &Document, path: &str) -> Option<std::path::PathBuf> {
+    if path.is_empty() {
+        return None;
+    }
+    let p = std::path::PathBuf::from(path.replace('/', "\\"));
+    let mut tries = vec![p.clone()];
+    if let Some(dir) = &doc.folder {
+        if p.is_relative() {
+            tries.push(dir.join(&p));
+        }
+        if let Some(name) = std::path::Path::new(&path.replace('\\', "/")).file_name() {
+            tries.push(dir.join(name));
+        }
+    }
+    tries.into_iter().find(|t| t.is_file())
+}
+
+/// Decode a picture, shrunk to fit a texture if it is very large.
+fn load_picture(path: &std::path::Path, max: u32) -> Option<image::RgbaImage> {
+    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
+    Some(img.to_rgba8())
 }
 
 fn upload_buf<T: Pod>(device: &wgpu::Device, v: &[T], label: &str) -> Option<(wgpu::Buffer, u32)> {
