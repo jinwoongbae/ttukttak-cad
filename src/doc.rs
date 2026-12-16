@@ -1,0 +1,711 @@
+//! Drawing document: layers and entities in world space (WCS).
+//!
+//! Every entity is stored in 3D. A 2D drawing is simply geometry that lies
+//! on the XY plane, so 2D and 3D share one model.
+
+use glam::{DMat4, DVec3};
+use std::sync::Arc;
+
+/// RGB colour, 0..=255 per channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+impl Rgb {
+    pub const WHITE: Rgb = Rgb(255, 255, 255);
+
+    pub fn to_f32(self) -> [f32; 3] {
+        [self.0 as f32 / 255.0, self.1 as f32 / 255.0, self.2 as f32 / 255.0]
+    }
+}
+
+/// A concrete colour: an AutoCAD Colour Index or true colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Color {
+    Aci(u8),
+    Rgb(Rgb),
+}
+
+impl Color {
+    pub fn rgb(self) -> Rgb {
+        match self {
+            Color::Aci(i) => aci(i),
+            Color::Rgb(c) => c,
+        }
+    }
+
+    /// Nearest ACI, for formats that only store an index.
+    pub fn to_aci(self) -> u8 {
+        match self {
+            Color::Aci(i) => i,
+            Color::Rgb(c) => nearest_aci(c),
+        }
+    }
+}
+
+/// Entity colour as DXF knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntColor {
+    ByLayer,
+    ByBlock,
+    Color(Color),
+}
+
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub name: String,
+    pub color: Color,
+    pub visible: bool,
+    /// Linetype name; empty or "Continuous" draws solid.
+    pub linetype: String,
+}
+
+impl Layer {
+    pub fn new(name: &str, color: Color) -> Self {
+        Layer { name: name.to_string(), color, visible: true, linetype: String::new() }
+    }
+}
+
+/// A dash pattern: lengths in drawing units, positive = dash, negative =
+/// gap, zero = dot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Linetype {
+    pub name: String,
+    pub desc: String,
+    pub dashes: Vec<f64>,
+}
+
+/// One face of a mesh. A triangle repeats its third point as the fourth.
+/// Bit i of `hidden` hides the edge pts[i] -> pts[(i + 1) % 4].
+#[derive(Clone, Copy, Debug)]
+pub struct MeshFace {
+    pub pts: [DVec3; 4],
+    pub hidden: u8,
+}
+
+impl MeshFace {
+    pub fn quad(pts: [DVec3; 4]) -> Self {
+        MeshFace { pts, hidden: 0 }
+    }
+
+    pub fn is_triangle(&self) -> bool {
+        self.pts[3].distance_squared(self.pts[2]) < 1e-18
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PolyVertex {
+    pub pos: DVec3,
+    /// tan(included angle / 4) of the arc to the next vertex; 0 = straight,
+    /// positive = counter-clockwise about the polyline normal.
+    pub bulge: f64,
+}
+
+/// Single-line TEXT or multi-line MTEXT, in the plane of `normal`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Text {
+    /// Plain text; '\n' separates lines.
+    pub text: String,
+    /// Anchor point (WCS) the alignment refers to.
+    pub pos: DVec3,
+    pub normal: DVec3,
+    /// Radians about `normal`, from the OCS X axis.
+    pub rotation: f64,
+    pub height: f64,
+    /// Width factor.
+    pub width: f64,
+    /// Oblique angle, radians.
+    pub oblique: f64,
+    /// 0 left, 1 center, 2 right.
+    pub halign: u8,
+    /// TEXT: 0 baseline, 1 bottom, 2 middle, 3 top. MTEXT: 1 bottom, 2 middle, 3 top.
+    pub valign: u8,
+    /// MTEXT box width for word wrap; 0 = none.
+    pub wrap: f64,
+    /// Line spacing factor.
+    pub spacing: f64,
+    pub mtext: bool,
+    /// Bit 2 = backwards, bit 4 = upside down.
+    pub flags: u8,
+    pub style: String,
+    /// Font files of the style, copied here so layout needs no lookup.
+    pub font: String,
+    pub bigfont: String,
+}
+
+impl Text {
+    pub fn new(text: String, pos: DVec3, height: f64, style: &TextStyle) -> Self {
+        Text {
+            text,
+            pos,
+            normal: DVec3::Z,
+            rotation: 0.0,
+            height,
+            width: style.width,
+            oblique: style.oblique,
+            halign: 0,
+            valign: 0,
+            wrap: 0.0,
+            spacing: 1.0,
+            mtext: false,
+            flags: 0,
+            style: style.name.clone(),
+            font: style.font.clone(),
+            bigfont: style.bigfont.clone(),
+        }
+    }
+}
+
+/// Text style: font files and defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    pub name: String,
+    pub font: String,
+    pub bigfont: String,
+    /// Fixed height; 0 = chosen per text.
+    pub height: f64,
+    pub width: f64,
+    pub oblique: f64,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        TextStyle { name: "Standard".into(), font: "txt".into(), bigfont: "whgtxt.shx".into(), height: 0.0, width: 1.0, oblique: 0.0 }
+    }
+}
+
+/// Ellipse or elliptical arc (DXF ELLIPSE).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ellipse {
+    pub center: DVec3,
+    /// Centre to the end of the major axis.
+    pub major: DVec3,
+    /// Minor / major axis length.
+    pub ratio: f64,
+    /// Parameters (radians); start == end - TAU for a full ellipse.
+    pub start: f64,
+    pub end: f64,
+    pub normal: DVec3,
+}
+
+impl Ellipse {
+    pub fn minor(&self) -> DVec3 {
+        self.normal.normalize_or(DVec3::Z).cross(self.major) * self.ratio
+    }
+    pub fn point(&self, t: f64) -> DVec3 {
+        self.center + self.major * t.cos() + self.minor() * t.sin()
+    }
+    pub fn is_closed(&self) -> bool {
+        (self.end - self.start - std::f64::consts::TAU).abs() < 1e-9 || (self.end - self.start).abs() < 1e-12
+    }
+    pub fn sweep(&self) -> f64 {
+        if self.is_closed() { std::f64::consts::TAU } else { (self.end - self.start).rem_euclid(std::f64::consts::TAU) }
+    }
+}
+
+/// NURBS curve (DXF SPLINE).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spline {
+    pub degree: usize,
+    pub knots: Vec<f64>,
+    pub ctrl: Vec<DVec3>,
+    /// Empty = all 1 (non-rational).
+    pub weights: Vec<f64>,
+    /// Used when there are no control points.
+    pub fit: Vec<DVec3>,
+    pub closed: bool,
+}
+
+/// One family of parallel dashed lines of a hatch pattern, in pattern
+/// space (before the hatch's scale and angle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatLine {
+    pub angle: f64,
+    pub base: glam::DVec2,
+    /// Shift from one line to the next (absolute, not along the line).
+    pub offset: glam::DVec2,
+    /// Dash lengths: positive = draw, negative = gap, 0 = dot.
+    pub dashes: Vec<f64>,
+}
+
+/// Hatch: boundary loops (even-odd) filled solid or with a pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hatch {
+    /// Closed loops, already tessellated, in WCS.
+    pub loops: Vec<Vec<DVec3>>,
+    pub normal: DVec3,
+    pub pattern: String,
+    pub solid: bool,
+    pub lines: Vec<PatLine>,
+    pub scale: f64,
+    /// Radians, about `normal`.
+    pub angle: f64,
+    /// Where the pattern is anchored (WCS).
+    pub origin: DVec3,
+}
+
+/// What a dimension measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DimKind {
+    /// Distance along `angle` in the plane (horizontal, vertical, rotated).
+    Linear,
+    /// Distance from `a` to `b`.
+    Aligned,
+    /// Angle at `c` from ray c->a to ray c->b, on the side of `at`.
+    Angular,
+    /// Circle through `b` about `a`, across the centre.
+    Diameter,
+    /// From centre `a` to `b` on the circle.
+    Radius,
+}
+
+impl DimKind {
+    /// DXF dimension type (group 70, low bits).
+    pub fn dxf(self) -> i64 {
+        match self {
+            DimKind::Linear => 0,
+            DimKind::Aligned => 1,
+            DimKind::Diameter => 3,
+            DimKind::Radius => 4,
+            DimKind::Angular => 5,
+        }
+    }
+    pub fn from_dxf(v: i64) -> Option<Self> {
+        Some(match v {
+            0 => DimKind::Linear,
+            1 => DimKind::Aligned,
+            3 => DimKind::Diameter,
+            4 => DimKind::Radius,
+            5 => DimKind::Angular,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            DimKind::Linear => "선형 치수",
+            DimKind::Aligned => "정렬 치수",
+            DimKind::Angular => "각도 치수",
+            DimKind::Diameter => "지름 치수",
+            DimKind::Radius => "반지름 치수",
+        }
+    }
+}
+
+/// Dimension.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dim {
+    pub kind: DimKind,
+    /// The measured points (see `DimKind`).
+    pub a: DVec3,
+    pub b: DVec3,
+    /// Vertex of an angular dimension.
+    pub c: DVec3,
+    /// Where the dimension line (or arc, or leader end) goes.
+    pub at: DVec3,
+    /// Measuring direction of a linear dimension.
+    pub angle: f64,
+    pub normal: DVec3,
+    /// Replaces the measured value when not empty; "<>" stands for it.
+    pub text: String,
+    pub height: f64,
+    pub style: String,
+    pub font: String,
+    pub bigfont: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum Geom {
+    Point(DVec3),
+    Line(DVec3, DVec3),
+    /// Full circle. `normal` is the plane normal (extrusion direction).
+    Circle { center: DVec3, radius: f64, normal: DVec3 },
+    /// Arc from `start` to `end` angle (radians, counter-clockwise) in the
+    /// plane defined by `normal`, measured from that plane's X axis (OCS).
+    Arc { center: DVec3, radius: f64, start: f64, end: f64, normal: DVec3 },
+    /// Polyline whose vertices lie in the plane of `normal`.
+    Polyline { verts: Vec<PolyVertex>, normal: DVec3, closed: bool },
+    /// Faces: 3D faces, solids and polyface meshes.
+    Mesh(Vec<MeshFace>),
+    Text(Box<Text>),
+    Ellipse(Box<Ellipse>),
+    Spline(Box<Spline>),
+    Hatch(Box<Hatch>),
+    Dim(Box<Dim>),
+    /// A placed block.
+    Insert(Box<Insert>),
+    /// An attribute definition (shown as its tag outside inserts).
+    AttDef(Box<AttDef>),
+    /// A construction line through `base` along `dir` (unit length),
+    /// endless both ways, or one way from `base` for a ray.
+    XLine { base: DVec3, dir: DVec3, ray: bool },
+}
+
+/// A named group of entities, placed by inserts. Shared: changing a
+/// definition means replacing it in the document and in every insert.
+#[derive(Debug)]
+pub struct Block {
+    pub name: String,
+    /// The point of the block that lands on an insert's position.
+    pub base: DVec3,
+    /// In block coordinates. Layer 0 and BYBLOCK take the insert's.
+    pub ents: Vec<Entity>,
+}
+
+/// A labelled text carried by an insert (title block fields and the like).
+#[derive(Clone, Debug)]
+pub struct Attrib {
+    pub tag: String,
+    /// In world coordinates.
+    pub text: Text,
+    /// Kept with the insert but not drawn.
+    pub invisible: bool,
+}
+
+/// Attribute flags (DXF group 70).
+pub const ATT_INVISIBLE: u8 = 1;
+pub const ATT_CONSTANT: u8 = 2;
+
+/// An attribute definition inside a block: each insert of the block
+/// carries a value for `tag`, placed and styled like `text`.
+#[derive(Clone, Debug)]
+pub struct AttDef {
+    pub tag: String,
+    /// Asked when inserting.
+    pub prompt: String,
+    /// `text.text` is the default value.
+    pub text: Text,
+    pub flags: u8,
+}
+
+impl AttDef {
+    pub fn constant(&self) -> bool {
+        self.flags & ATT_CONSTANT != 0
+    }
+
+    /// What the definition looks like on its own: its tag.
+    pub fn tag_text(&self) -> Text {
+        let mut t = self.text.clone();
+        t.text = if self.tag.is_empty() { "?".into() } else { self.tag.clone() };
+        t
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Insert {
+    pub block: Arc<Block>,
+    /// Where the block's base point goes (WCS).
+    pub pos: DVec3,
+    pub scale: DVec3,
+    /// Radians, about `normal`.
+    pub rotation: f64,
+    pub normal: DVec3,
+    pub attribs: Vec<Attrib>,
+}
+
+impl Insert {
+    pub fn new(block: Arc<Block>, pos: DVec3) -> Self {
+        Insert { block, pos, scale: DVec3::ONE, rotation: 0.0, normal: DVec3::Z, attribs: Vec::new() }
+    }
+
+    /// Block coordinates -> world.
+    pub fn matrix(&self) -> DMat4 {
+        let n = self.normal.normalize_or(DVec3::Z);
+        let (ax, ay) = ocs_axes(n);
+        let ocs = DMat4::from_cols(ax.extend(0.0), ay.extend(0.0), n.extend(0.0), glam::DVec4::W);
+        DMat4::from_translation(self.pos) * ocs * DMat4::from_rotation_z(self.rotation) * DMat4::from_scale(self.scale) * DMat4::from_translation(-self.block.base)
+    }
+}
+
+impl Geom {
+    /// Korean display name of the entity type.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Geom::Point(_) => "점",
+            Geom::Line(..) => "선",
+            Geom::Circle { .. } => "원",
+            Geom::Arc { .. } => "호",
+            Geom::Polyline { .. } => "폴리선",
+            Geom::Mesh(f) if f.len() == 1 => "3D 면",
+            Geom::Mesh(_) => "메쉬",
+            Geom::Text(t) if t.mtext => "여러 줄 문자",
+            Geom::Text(_) => "문자",
+            Geom::Ellipse(e) if e.is_closed() => "타원",
+            Geom::Ellipse(_) => "타원형 호",
+            Geom::Spline(_) => "스플라인",
+            Geom::Hatch(_) => "해치",
+            Geom::Dim(d) => d.kind.name(),
+            Geom::Insert(_) => "블록",
+            Geom::AttDef(_) => "속성 정의",
+            Geom::XLine { ray: false, .. } => "구성선",
+            Geom::XLine { ray: true, .. } => "광선",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entity {
+    pub layer: usize,
+    pub color: EntColor,
+    pub geom: Geom,
+    /// Linetype: empty = BYLAYER, "BYBLOCK", or a linetype's name.
+    pub linetype: String,
+    /// The entity's own linetype scale, on top of the drawing's.
+    pub ltscale: f64,
+}
+
+impl Entity {
+    pub fn new(layer: usize, color: EntColor, geom: Geom) -> Self {
+        Entity { layer, color, geom, linetype: String::new(), ltscale: 1.0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Document {
+    pub layers: Vec<Layer>,
+    pub entities: Vec<Entity>,
+    /// Layer that new entities go on.
+    pub current_layer: usize,
+    pub styles: Vec<TextStyle>,
+    /// Style and height of new text.
+    pub current_style: usize,
+    pub text_height: f64,
+    /// Block definitions, inserted or not.
+    pub blocks: Vec<Arc<Block>>,
+    /// Linetypes the drawing defines (Continuous is implied).
+    pub linetypes: Vec<Linetype>,
+    /// Drawing-wide linetype scale ($LTSCALE).
+    pub ltscale: f64,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Document {
+            layers: vec![Layer::new("0", Color::Aci(7))],
+            entities: Vec::new(),
+            current_layer: 0,
+            styles: vec![TextStyle::default()],
+            current_style: 0,
+            text_height: 2.5,
+            blocks: Vec::new(),
+            linetypes: Vec::new(),
+            ltscale: 1.0,
+        }
+    }
+}
+
+impl Document {
+    pub fn style(&self, name: &str) -> Option<&TextStyle> {
+        self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
+    /// A height for new text and dimensions: what the drawing already
+    /// uses, or a size that reads well at the drawing's scale.
+    pub fn suggested_text_height(&self) -> f64 {
+        let mut hs: Vec<f64> = self
+            .entities
+            .iter()
+            .filter_map(|e| match &e.geom {
+                Geom::Text(t) => Some(t.height),
+                Geom::Dim(d) => Some(d.height),
+                _ => None,
+            })
+            .collect();
+        if !hs.is_empty() {
+            hs.sort_by(f64::total_cmp);
+            return hs[hs.len() / 2];
+        }
+        match self.bounds() {
+            Some((lo, hi)) if (hi - lo).length() > 0.0 => {
+                let v = (hi - lo).length() / 60.0;
+                let p = 10f64.powf(v.log10().floor());
+                [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * p).min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs())).unwrap()
+            }
+            _ => self.text_height,
+        }
+    }
+
+    pub fn current_text_style(&self) -> TextStyle {
+        self.styles.get(self.current_style).cloned().unwrap_or_default()
+    }
+
+    /// Index of the layer called `name`, creating it if needed.
+    pub fn block(&self, name: &str) -> Option<&Arc<Block>> {
+        self.blocks.iter().find(|b| b.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn layer_index(&mut self, name: &str) -> usize {
+        if let Some(i) = self.layers.iter().position(|l| l.name == name) {
+            return i;
+        }
+        self.layers.push(Layer::new(name, Color::Aci(7)));
+        self.layers.len() - 1
+    }
+
+    pub fn resolve_color(&self, e: &Entity) -> Rgb {
+        match e.color {
+            EntColor::Color(c) => c.rgb(),
+            EntColor::ByLayer | EntColor::ByBlock => {
+                self.layers.get(e.layer).map(|l| l.color.rgb()).unwrap_or(Rgb::WHITE)
+            }
+        }
+    }
+
+    pub fn linetype(&self, name: &str) -> Option<&Linetype> {
+        self.linetypes.iter().find(|l| l.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The dash pattern a linetype choice draws with, for an entity on
+    /// `layer`; `None` draws solid. BYBLOCK outside a block is solid.
+    pub fn pattern(&self, linetype: &str, layer: usize) -> Option<&[f64]> {
+        let name = if linetype.is_empty() || linetype.eq_ignore_ascii_case("BYLAYER") {
+            self.layers.get(layer).map_or("", |l| l.linetype.as_str())
+        } else {
+            linetype
+        };
+        let lt = self.linetype(name)?;
+        (lt.dashes.len() >= 2).then_some(lt.dashes.as_slice())
+    }
+
+    /// Makes sure a linetype is defined, taking it from the built-in set.
+    pub fn ensure_linetype(&mut self, name: &str) {
+        if self.linetype(name).is_none()
+            && let Some(lt) = crate::linetype::standard().into_iter().find(|l| l.name.eq_ignore_ascii_case(name))
+        {
+            self.linetypes.push(lt);
+        }
+    }
+
+    pub fn is_visible(&self, idx: usize) -> bool {
+        self.entities.get(idx).is_some_and(|e| self.layers.get(e.layer).is_some_and(|l| l.visible))
+    }
+
+    /// Axis-aligned bounds of all visible geometry, if any.
+    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        let mut lo = DVec3::splat(f64::INFINITY);
+        let mut hi = DVec3::splat(f64::NEG_INFINITY);
+        let mut any = false;
+        for (i, e) in self.entities.iter().enumerate() {
+            if !self.is_visible(i) {
+                continue;
+            }
+            if let Some((a, b)) = geom_bounds(&e.geom) {
+                lo = lo.min(a);
+                hi = hi.max(b);
+                any = true;
+            }
+        }
+        any.then_some((lo, hi))
+    }
+
+    /// A fresh layer name like "레이어1".
+    pub fn new_layer_name(&self) -> String {
+        (1..)
+            .map(|i| format!("레이어{i}"))
+            .find(|n| !self.layers.iter().any(|l| &l.name == n))
+            .unwrap()
+    }
+}
+
+pub fn geom_bounds(g: &Geom) -> Option<(DVec3, DVec3)> {
+    let mut lo = DVec3::splat(f64::INFINITY);
+    let mut hi = DVec3::splat(f64::NEG_INFINITY);
+    // Endless lines do not stretch the drawing: only their base counts.
+    if let Geom::XLine { base, .. } = g {
+        return Some((*base, *base));
+    }
+    let extra: Vec<DVec3> = match g {
+        Geom::Text(t) => crate::text::layout(t).corners.to_vec(),
+        Geom::AttDef(a) => crate::text::layout(&a.tag_text()).corners.to_vec(),
+        Geom::Hatch(h) => h.loops.iter().flatten().copied().collect(),
+        Geom::Dim(d) => crate::dim::layout(d).strokes.into_iter().flatten().collect(),
+        _ => Vec::new(),
+    };
+    if !extra.is_empty() || matches!(g, Geom::Text(_) | Geom::AttDef(_) | Geom::Hatch(_) | Geom::Dim(_)) {
+        for p in extra {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        return lo.x.is_finite().then_some((lo, hi));
+    }
+    for strip in crate::geom::strips(g) {
+        for p in strip {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    if let Geom::Point(p) = g {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    lo.x.is_finite().then_some((lo, hi))
+}
+
+/// DXF "arbitrary axis algorithm": the OCS X and Y axes for a plane normal.
+pub fn ocs_axes(normal: DVec3) -> (DVec3, DVec3) {
+    let n = normal.normalize_or(DVec3::Z);
+    let ax = if n.x.abs() < 1.0 / 64.0 && n.y.abs() < 1.0 / 64.0 {
+        DVec3::Y.cross(n)
+    } else {
+        DVec3::Z.cross(n)
+    }
+    .normalize();
+    let ay = n.cross(ax).normalize();
+    (ax, ay)
+}
+
+/// A world-space point on a circle/arc at `angle` radians.
+pub fn point_on_circle(center: DVec3, radius: f64, normal: DVec3, angle: f64) -> DVec3 {
+    let (ax, ay) = ocs_axes(normal);
+    center + (ax * angle.cos() + ay * angle.sin()) * radius
+}
+
+/// AutoCAD Colour Index -> RGB.
+pub fn aci(i: u8) -> Rgb {
+    match i {
+        1 => Rgb(255, 0, 0),
+        2 => Rgb(255, 255, 0),
+        3 => Rgb(0, 255, 0),
+        4 => Rgb(0, 255, 255),
+        5 => Rgb(0, 0, 255),
+        6 => Rgb(255, 0, 255),
+        8 => Rgb(128, 128, 128),
+        9 => Rgb(192, 192, 192),
+        10..=249 => {
+            // 24 hues x 5 shades x (full, half saturation).
+            let hue = ((i - 10) / 10) as f32 * 15.0;
+            let k = (i - 10) % 10;
+            let value = [1.0, 0.65, 0.5, 0.3, 0.15][(k / 2) as usize];
+            let sat = if k.is_multiple_of(2) { 1.0 } else { 0.5 };
+            hsv(hue, sat, value)
+        }
+        250..=255 => {
+            let g = [51, 91, 132, 173, 214, 255][(i - 250) as usize];
+            Rgb(g, g, g)
+        }
+        // 7 (and 0 / out of range): white on a dark background.
+        _ => Rgb::WHITE,
+    }
+}
+
+pub fn nearest_aci(c: Rgb) -> u8 {
+    let d = |a: Rgb| {
+        let (r, g, b) = (a.0 as i32 - c.0 as i32, a.1 as i32 - c.1 as i32, a.2 as i32 - c.2 as i32);
+        r * r + g * g + b * b
+    };
+    (1..=255u8).min_by_key(|i| d(aci(*i))).unwrap()
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> Rgb {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to = |f: f32| ((f + m) * 255.0).round() as u8;
+    Rgb(to(r), to(g), to(b))
+}

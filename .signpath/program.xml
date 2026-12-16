@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath artifact configuration "program" (paste into signpath.io).
+     The upload is our own exe only; LibreDWG's files are never signed. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="ttukttak-cad.exe" product-name="뚝딱캐드">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

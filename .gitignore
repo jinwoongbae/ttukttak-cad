@@ -1,0 +1,5 @@
+/target
+/dist
+# LibreDWG binaries: fetched and hash-checked by the release workflow
+/third_party/libredwg/*.exe
+/third_party/libredwg/*.dll

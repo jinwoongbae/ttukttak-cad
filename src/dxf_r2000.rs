@@ -1,0 +1,1104 @@
+//! DXF writer, R2000 (AC1015) ASCII in code page 949.
+//!
+//! R2000 keeps what R12 cannot: hatches with their pattern, ellipses,
+//! splines, multi-line text and dimensions as dimensions. It needs object
+//! handles, owners and the layout objects AutoCAD expects; those come from
+//! `r2000_template.dxf`, a minimal empty R2000 drawing whose `{{…}}` marks
+//! this writer fills.
+
+use crate::doc::{DimKind, Document, EntColor, Entity, Geom, Hatch, Spline, Text, ocs_axes};
+use crate::dxf_write::{Out, encode_cp949, to_ocs};
+use glam::{DVec2, DVec3};
+
+const TEMPLATE: &str = include_str!("r2000_template.dxf");
+/// Handles fixed by the template.
+const MODEL_SPACE: &str = "17";
+const LAYER_TABLE: &str = "1";
+const LTYPE_TABLE: &str = "2";
+const STYLE_TABLE: &str = "5";
+const APPID_TABLE: &str = "3";
+const DIMSTYLE_TABLE: &str = "4";
+const BLOCK_TABLE: &str = "9";
+const PLOT_STYLE: &str = "13";
+/// The Standard text style keeps its template handle: the multileader
+/// style in the objects section points at it.
+const STANDARD_STYLE: &str = "29";
+const STANDARD_DIMSTYLE: &str = "2B";
+/// Our handles start above every handle in the template.
+const FIRST_HANDLE: u64 = 0x100;
+
+/// Marks dimensions this program wrote, so reading them back gives
+/// editable dimensions instead of the block's lines.
+pub const APP: &str = "TTUKTTAK";
+
+struct W {
+    next: u64,
+    /// Linetype group 6 and scale 48 of the entity being written.
+    lt: Option<String>,
+    ltscale: f64,
+}
+
+impl W {
+    fn handle(&mut self) -> String {
+        let h = format!("{:X}", self.next);
+        self.next += 1;
+        h
+    }
+}
+
+fn layer_name(doc: &Document, e: &Entity) -> String {
+    doc.layers.get(e.layer).map(|l| l.name.clone()).unwrap_or_else(|| "0".into())
+}
+
+/// Entity start: type, handle, owner, layer and colour.
+fn head(o: &mut Out, w: &mut W, kind: &str, owner: &str, layer: &str, color: EntColor) -> String {
+    let h = w.handle();
+    o.g(0, kind);
+    o.g(5, &h);
+    o.g(330, owner);
+    o.g(100, "AcDbEntity");
+    o.g(8, layer);
+    match color {
+        EntColor::ByLayer => {}
+        EntColor::ByBlock => o.g(62, 0),
+        EntColor::Color(c) => o.g(62, c.to_aci()),
+    }
+    if let Some(lt) = &w.lt {
+        o.g(6, lt);
+    }
+    if (w.ltscale - 1.0).abs() > 1e-12 {
+        o.f(48, w.ltscale);
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single_text(o: &mut Out, w: &mut W, owner: &str, layer: &str, color: EntColor, t: &Text, line: &str, pos: DVec3, valign: u8) {
+    head(o, w, "TEXT", owner, layer, color);
+    text_body(o, t, line, pos, valign);
+    o.g(100, "AcDbText");
+    if valign != 0 {
+        o.g(73, valign);
+    }
+}
+
+/// The text groups TEXT and ATTRIB share.
+fn text_body(o: &mut Out, t: &Text, line: &str, pos: DVec3, valign: u8) {
+    o.g(100, "AcDbText");
+    let q = to_ocs(pos, t.normal);
+    o.p(10, q);
+    o.f(40, t.height);
+    o.g(1, crate::text::encode_text_codes(line));
+    if t.rotation != 0.0 {
+        o.f(50, t.rotation.to_degrees().rem_euclid(360.0));
+    }
+    if (t.width - 1.0).abs() > 1e-12 {
+        o.f(41, t.width);
+    }
+    if t.oblique != 0.0 {
+        o.f(51, t.oblique.to_degrees());
+    }
+    o.g(7, &t.style);
+    if t.flags != 0 {
+        o.g(71, t.flags);
+    }
+    if t.halign != 0 || valign != 0 {
+        o.g(72, t.halign);
+        o.p(11, q);
+    }
+    o.normal(t.normal);
+}
+
+/// MTEXT content: plain text with its control characters escaped.
+fn mtext_content(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push_str("\\P"),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn mtext(o: &mut Out, w: &mut W, owner: &str, layer: &str, color: EntColor, t: &Text) {
+    head(o, w, "MTEXT", owner, layer, color);
+    o.g(100, "AcDbMText");
+    o.p(10, t.pos);
+    o.f(40, t.height);
+    o.f(41, t.wrap.max(0.0));
+    let row = match t.valign {
+        3 => 0,
+        2 => 1,
+        _ => 2,
+    };
+    o.g(71, row * 3 + t.halign.min(2) as i32 + 1);
+    o.g(72, 1);
+    // Group 3 carries 250-character chunks, group 1 the rest.
+    let content: Vec<char> = mtext_content(&t.text).chars().collect();
+    let mut chunks: Vec<String> = content.chunks(250).map(|c| c.iter().collect()).collect();
+    let last = chunks.pop().unwrap_or_default();
+    for c in chunks {
+        o.g(3, c);
+    }
+    o.g(1, last);
+    o.g(7, &t.style);
+    o.normal(t.normal);
+    let (ax, ay) = ocs_axes(t.normal);
+    o.p(11, ax * t.rotation.cos() + ay * t.rotation.sin());
+    o.g(73, 1);
+    o.f(44, t.spacing);
+}
+
+/// The pattern lines as DXF stores them: scaled, rotated and placed.
+fn pattern_lines(h: &Hatch) -> Vec<(f64, DVec2, DVec2, Vec<f64>)> {
+    let (ax, ay) = ocs_axes(h.normal);
+    let org = DVec2::new(h.origin.dot(ax), h.origin.dot(ay));
+    let rot = |v: DVec2| DVec2::from_angle(h.angle).rotate(v);
+    let s = h.scale;
+    h.lines.iter().map(|l| (l.angle + h.angle, org + rot(l.base * s), rot(l.offset * s), l.dashes.iter().map(|d| d * s).collect())).collect()
+}
+
+fn hatch(o: &mut Out, w: &mut W, owner: &str, layer: &str, color: EntColor, h: &Hatch) {
+    let n = h.normal;
+    let elev = h.loops.first().and_then(|l| l.first()).map(|p| p.dot(n)).unwrap_or(0.0);
+    head(o, w, "HATCH", owner, layer, color);
+    o.g(100, "AcDbHatch");
+    o.p(10, DVec3::new(0.0, 0.0, elev));
+    o.p(210, n);
+    o.g(2, &h.pattern);
+    o.g(70, if h.solid { 1 } else { 0 });
+    o.g(71, 0);
+    let loops: Vec<&Vec<DVec3>> = h.loops.iter().filter(|l| l.len() >= 3).collect();
+    o.g(91, loops.len());
+    for (k, l) in loops.iter().enumerate() {
+        // Polyline path; the first is the outer one.
+        o.g(92, if k == 0 { 3 } else { 2 });
+        o.g(72, 0);
+        o.g(73, 1);
+        o.g(93, l.len());
+        for p in *l {
+            let q = to_ocs(*p, n);
+            o.f(10, q.x);
+            o.f(20, q.y);
+        }
+        o.g(97, 0);
+    }
+    o.g(75, 0);
+    o.g(76, 1);
+    if !h.solid {
+        o.f(52, h.angle.to_degrees());
+        o.f(41, h.scale);
+        o.g(77, 0);
+        let lines = pattern_lines(h);
+        o.g(78, lines.len());
+        for (a, base, off, dashes) in lines {
+            o.f(53, a.to_degrees());
+            o.f(43, base.x);
+            o.f(44, base.y);
+            o.f(45, off.x);
+            o.f(46, off.y);
+            o.g(79, dashes.len());
+            for d in dashes {
+                o.f(49, d);
+            }
+        }
+    }
+    o.g(98, 0);
+}
+
+/// A spline AutoCAD accepts: control points with a matching knot vector.
+fn spline(o: &mut Out, w: &mut W, owner: &str, layer: &str, color: EntColor, sp: &Spline) {
+    let (degree, ctrl, mut knots, weights) = if sp.ctrl.len() >= 2 {
+        (sp.degree.clamp(1, sp.ctrl.len() - 1), sp.ctrl.clone(), sp.knots.clone(), sp.weights.clone())
+    } else if let Some((d, k, c)) = crate::geom::interpolate(&sp.fit, sp.closed) {
+        // Fit points only: the curve we draw through them.
+        (d, c, k, Vec::new())
+    } else {
+        (1, sp.fit.clone(), Vec::new(), Vec::new())
+    };
+    if knots.len() != ctrl.len() + degree + 1 {
+        // Clamped, uniform.
+        let spans = ctrl.len() - degree;
+        knots = (0..ctrl.len() + degree + 1).map(|i| i.saturating_sub(degree).min(spans) as f64).collect();
+    }
+    let rational = weights.len() == ctrl.len() && weights.iter().any(|v| (v - 1.0).abs() > 1e-12);
+    let n = plane_normal(&ctrl);
+    head(o, w, "SPLINE", owner, layer, color);
+    o.g(100, "AcDbSpline");
+    o.p(210, n);
+    o.g(70, 8 | if sp.closed { 1 } else { 0 } | if rational { 4 } else { 0 });
+    o.g(71, degree);
+    o.g(72, knots.len());
+    o.g(73, ctrl.len());
+    o.g(74, 0);
+    o.f(42, 1e-10);
+    o.f(43, 1e-10);
+    for k in &knots {
+        o.f(40, *k);
+    }
+    if rational {
+        for v in &weights {
+            o.f(41, *v);
+        }
+    }
+    for p in &ctrl {
+        o.p(10, *p);
+    }
+}
+
+/// Normal of the plane the points lie in (Newell's method), +Z if none.
+fn plane_normal(pts: &[DVec3]) -> DVec3 {
+    let mut n = DVec3::ZERO;
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        n += DVec3::new((a.y - b.y) * (a.z + b.z), (a.z - b.z) * (a.x + b.x), (a.x - b.x) * (a.y + b.y));
+    }
+    let n = n.normalize_or(DVec3::Z);
+    if n.z < 0.0 { -n } else { n }
+}
+
+struct AnonBlock {
+    name: String,
+    record: String,
+    body: Out,
+    base: DVec3,
+    anonymous: bool,
+}
+
+/// Blocks going into the file: the drawing's own, then one per dimension.
+struct Blocks {
+    list: Vec<AnonBlock>,
+    /// Written name of each block definition, by address.
+    names: std::collections::HashMap<usize, String>,
+    dims: usize,
+}
+
+fn block_key(b: &std::sync::Arc<crate::doc::Block>) -> usize {
+    std::sync::Arc::as_ptr(b) as usize
+}
+
+/// Every block definition the drawing uses or keeps, nested ones included.
+fn all_blocks(doc: &Document) -> Vec<std::sync::Arc<crate::doc::Block>> {
+    let mut out: Vec<std::sync::Arc<crate::doc::Block>> = Vec::new();
+    fn visit(b: &std::sync::Arc<crate::doc::Block>, out: &mut Vec<std::sync::Arc<crate::doc::Block>>) {
+        if out.iter().any(|x| std::sync::Arc::ptr_eq(x, b)) {
+            return;
+        }
+        // Nested blocks first, so definitions come before their use.
+        for e in &b.ents {
+            if let Geom::Insert(i) = &e.geom {
+                visit(&i.block, out);
+            }
+        }
+        out.push(b.clone());
+    }
+    for b in &doc.blocks {
+        visit(b, &mut out);
+    }
+    for e in &doc.entities {
+        if let Geom::Insert(i) = &e.geom {
+            visit(&i.block, &mut out);
+        }
+    }
+    out
+}
+
+fn insert(o: &mut Out, w: &mut W, blocks: &mut Blocks, owner: &str, layer: &str, color: EntColor, ins: &crate::doc::Insert) {
+    let Some(name) = blocks.names.get(&block_key(&ins.block)).cloned() else { return };
+    let h = head(o, w, "INSERT", owner, layer, color);
+    o.g(100, "AcDbBlockReference");
+    if !ins.attribs.is_empty() {
+        o.g(66, 1);
+    }
+    o.g(2, name);
+    o.p(10, to_ocs(ins.pos, ins.normal));
+    for (code, v) in [(41, ins.scale.x), (42, ins.scale.y), (43, ins.scale.z)] {
+        if (v - 1.0).abs() > 1e-12 {
+            o.f(code, v);
+        }
+    }
+    if ins.rotation != 0.0 {
+        o.f(50, ins.rotation.to_degrees().rem_euclid(360.0));
+    }
+    o.normal(ins.normal);
+    if ins.attribs.is_empty() {
+        return;
+    }
+    for a in &ins.attribs {
+        let t = &a.text;
+        head(o, w, "ATTRIB", &h, layer, color);
+        text_body(o, t, &t.text, t.pos, t.valign);
+        o.g(100, "AcDbAttribute");
+        o.g(2, &a.tag);
+        o.g(70, if a.invisible { crate::doc::ATT_INVISIBLE } else { 0 });
+        if t.valign != 0 {
+            o.g(74, t.valign);
+        }
+    }
+    head(o, w, "SEQEND", &h, layer, color);
+}
+
+fn dimension(o: &mut Out, w: &mut W, blocks: &mut Blocks, owner: &str, layer: &str, color: EntColor, d: &crate::doc::Dim) {
+    // The picture AutoCAD shows until it redraws the dimension itself.
+    let name = format!("*D{}", blocks.dims + 1);
+    blocks.dims += 1;
+    let record = w.handle();
+    let mut b = Out(String::new());
+    let mut l = crate::dim::layout(d);
+    let t = crate::dim::text_of(d);
+    let tl = crate::text::layout(&t);
+    l.strokes.truncate(l.strokes.len() - tl.strokes.len());
+    l.tris.truncate(l.tris.len() - tl.tris.len());
+    for s in &l.strokes {
+        for seg in s.windows(2) {
+            head(&mut b, w, "LINE", &record, "0", EntColor::ByBlock);
+            b.g(100, "AcDbLine");
+            b.p(10, seg[0]);
+            b.p(11, seg[1]);
+        }
+    }
+    for tri in &l.tris {
+        let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or(DVec3::Z);
+        head(&mut b, w, "SOLID", &record, "0", EntColor::ByBlock);
+        b.g(100, "AcDbTrace");
+        for (k, p) in [tri[0], tri[1], tri[2], tri[2]].iter().enumerate() {
+            b.p(10 + k as i32, to_ocs(*p, n));
+        }
+        b.normal(n);
+    }
+    single_text(&mut b, w, &record, "0", EntColor::ByBlock, &t, &t.text, t.pos, t.valign);
+    blocks.list.push(AnonBlock { name: name.clone(), record, body: b, base: DVec3::ZERO, anonymous: true });
+
+    head(o, w, "DIMENSION", owner, layer, color);
+    o.g(100, "AcDbDimension");
+    o.g(2, &name);
+    let radial = crate::dim::radial_points(d);
+    let def = match d.kind {
+        DimKind::Diameter => radial.1,
+        DimKind::Radius => d.a,
+        _ => d.at,
+    };
+    o.p(10, def);
+    o.p(11, crate::dim::text_middle(d));
+    // Bit 32: the block belongs to this dimension alone.
+    o.g(70, d.kind.dxf() | 32);
+    o.g(71, 5);
+    if !d.text.is_empty() {
+        o.g(1, &d.text);
+    }
+    o.g(3, "Standard");
+    o.normal(d.normal);
+    match d.kind {
+        DimKind::Linear | DimKind::Aligned => {
+            o.g(100, "AcDbAlignedDimension");
+            o.p(13, d.a);
+            o.p(14, d.b);
+            if d.kind == DimKind::Linear {
+                o.f(50, d.angle.to_degrees());
+                o.g(100, "AcDbRotatedDimension");
+            }
+        }
+        DimKind::Diameter | DimKind::Radius => {
+            o.g(100, if d.kind == DimKind::Diameter { "AcDbDiametricDimension" } else { "AcDbRadialDimension" });
+            o.p(15, radial.0);
+            o.f(40, radial.2);
+        }
+        DimKind::Angular => {
+            o.g(100, "AcDb3PointAngularDimension");
+            o.p(13, d.a);
+            o.p(14, d.b);
+            o.p(15, d.c);
+        }
+    }
+    // Per-dimension sizes, as AutoCAD keeps style overrides.
+    let h = d.height;
+    o.g(1001, "ACAD");
+    o.g(1000, "DSTYLE");
+    o.g(1002, "{");
+    for (var, v) in [(140, h), (41, h), (42, h * 0.35), (44, h * 0.7), (147, h * 0.1)] {
+        o.g(1070, var);
+        o.f(1040, v);
+    }
+    o.g(1002, "}");
+    // Everything needed to get the same dimension back.
+    o.g(1001, APP);
+    o.f(1040, h);
+    o.f(1040, d.angle);
+    o.g(1070, d.kind.dxf());
+    for p in [d.a, d.b, d.c, d.at] {
+        o.f(1010, p.x);
+        o.f(1020, p.y);
+        o.f(1030, p.z);
+    }
+}
+
+fn polyface(o: &mut Out, w: &mut W, owner: &str, layer: &str, color: EntColor, faces: &[crate::doc::MeshFace]) {
+    let mut verts: Vec<DVec3> = Vec::new();
+    let mut index = |p: DVec3| -> i64 {
+        if let Some(i) = verts.iter().position(|q| q.distance_squared(p) < 1e-20) {
+            return i as i64 + 1;
+        }
+        verts.push(p);
+        verts.len() as i64
+    };
+    let recs: Vec<Vec<i64>> = faces
+        .iter()
+        .map(|f| {
+            let n = if f.is_triangle() { 3 } else { 4 };
+            (0..n)
+                .map(|k| {
+                    let bit = if n == 3 && k == 2 { 3 } else { k };
+                    let i = index(f.pts[k]);
+                    if f.hidden & (1 << bit) != 0 { -i } else { i }
+                })
+                .collect()
+        })
+        .collect();
+    let pl = head(o, w, "POLYLINE", owner, layer, color);
+    o.g(100, "AcDbPolyFaceMesh");
+    o.g(66, 1);
+    o.p(10, DVec3::ZERO);
+    o.g(70, 64);
+    o.g(71, verts.len());
+    o.g(72, recs.len());
+    for p in &verts {
+        head(o, w, "VERTEX", &pl, layer, color);
+        o.g(100, "AcDbVertex");
+        o.g(100, "AcDbPolyFaceMeshVertex");
+        o.p(10, *p);
+        o.g(70, 192);
+    }
+    for r in &recs {
+        head(o, w, "VERTEX", &pl, layer, color);
+        o.g(100, "AcDbFaceRecord");
+        o.p(10, DVec3::ZERO);
+        o.g(70, 128);
+        for (k, i) in r.iter().enumerate() {
+            o.g(71 + k as i32, i);
+        }
+    }
+    head(o, w, "SEQEND", &pl, layer, color);
+}
+
+fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entity, owner: &str) {
+    let layer = layer_name(doc, e);
+    let layer = layer.as_str();
+    let c = e.color;
+    w.lt = crate::dxf_write::entity_linetype(doc, &e.linetype).map(str::to_string);
+    w.ltscale = e.ltscale;
+    let ms = owner;
+    match &e.geom {
+        Geom::Insert(ins) => insert(o, w, blocks, ms, layer, c, ins),
+        Geom::Point(p) => {
+            head(o, w, "POINT", ms, layer, c);
+            o.g(100, "AcDbPoint");
+            o.p(10, *p);
+        }
+        Geom::Line(a, b) => {
+            head(o, w, "LINE", ms, layer, c);
+            o.g(100, "AcDbLine");
+            o.p(10, *a);
+            o.p(11, *b);
+        }
+        Geom::XLine { base, dir, ray } => {
+            let kind = if *ray { "RAY" } else { "XLINE" };
+            head(o, w, kind, ms, layer, c);
+            o.g(100, if *ray { "AcDbRay" } else { "AcDbXline" });
+            o.p(10, *base);
+            o.p(11, dir.normalize_or(DVec3::X));
+        }
+        Geom::Circle { center, radius, normal } => {
+            head(o, w, "CIRCLE", ms, layer, c);
+            o.g(100, "AcDbCircle");
+            o.p(10, to_ocs(*center, *normal));
+            o.f(40, *radius);
+            o.normal(*normal);
+        }
+        Geom::Arc { center, radius, start, end, normal } => {
+            head(o, w, "ARC", ms, layer, c);
+            o.g(100, "AcDbCircle");
+            o.p(10, to_ocs(*center, *normal));
+            o.f(40, *radius);
+            o.normal(*normal);
+            o.g(100, "AcDbArc");
+            o.f(50, start.to_degrees().rem_euclid(360.0));
+            o.f(51, end.to_degrees().rem_euclid(360.0));
+        }
+        Geom::Polyline { verts, normal, closed } => {
+            head(o, w, "LWPOLYLINE", ms, layer, c);
+            o.g(100, "AcDbPolyline");
+            o.g(90, verts.len());
+            o.g(70, if *closed { 1 } else { 0 });
+            let elev = verts.first().map(|v| v.pos.dot(*normal)).unwrap_or(0.0);
+            if elev != 0.0 {
+                o.f(38, elev);
+            }
+            for v in verts {
+                let q = to_ocs(v.pos, *normal);
+                o.f(10, q.x);
+                o.f(20, q.y);
+                if v.bulge != 0.0 {
+                    o.f(42, v.bulge);
+                }
+            }
+            o.normal(*normal);
+        }
+        Geom::Text(t) if t.mtext => mtext(o, w, ms, layer, c, t),
+        Geom::Text(t) => {
+            if t.text.contains('\n') {
+                for (line, p) in crate::text::export_lines(t) {
+                    if !line.is_empty() {
+                        single_text(o, w, ms, layer, c, t, &line, p, 0);
+                    }
+                }
+            } else {
+                single_text(o, w, ms, layer, c, t, &t.text, t.pos, t.valign);
+            }
+        }
+        Geom::AttDef(a) => {
+            let t = &a.text;
+            head(o, w, "ATTDEF", ms, layer, c);
+            let first = t.text.lines().next().unwrap_or("");
+            text_body(o, t, first, t.pos, t.valign);
+            o.g(100, "AcDbAttributeDefinition");
+            o.g(3, &a.prompt);
+            o.g(2, &a.tag);
+            o.g(70, a.flags);
+            if t.valign != 0 {
+                o.g(74, t.valign);
+            }
+        }
+        Geom::Ellipse(el) => {
+            head(o, w, "ELLIPSE", ms, layer, c);
+            o.g(100, "AcDbEllipse");
+            o.p(10, el.center);
+            o.p(11, el.major);
+            o.normal(el.normal);
+            o.f(40, el.ratio);
+            o.f(41, el.start);
+            o.f(42, el.end);
+        }
+        Geom::Spline(sp) => spline(o, w, ms, layer, c, sp),
+        Geom::Hatch(h) => hatch(o, w, ms, layer, c, h),
+        Geom::Dim(d) => dimension(o, w, blocks, ms, layer, c, d),
+        Geom::Mesh(faces) if faces.len() == 1 => {
+            let f = &faces[0];
+            head(o, w, "3DFACE", ms, layer, c);
+            o.g(100, "AcDbFace");
+            for (k, p) in f.pts.iter().enumerate() {
+                o.p(10 + k as i32, *p);
+            }
+            if f.hidden != 0 {
+                o.g(70, f.hidden);
+            }
+        }
+        Geom::Mesh(faces) => polyface(o, w, ms, layer, c, faces),
+    }
+}
+
+pub fn write(doc: &Document) -> Vec<u8> {
+    let mut w = W { next: FIRST_HANDLE, lt: None, ltscale: 1.0 };
+
+    // Layers; layer 0 must exist.
+    let mut layers = Out(String::new());
+    let mut n_layers = doc.layers.len();
+    if !doc.layers.iter().any(|l| l.name == "0") {
+        n_layers += 1;
+        record(&mut layers, &mut w, "LAYER", LAYER_TABLE, "AcDbLayerTableRecord");
+        layers.g(2, "0");
+        layers.g(70, 0);
+        layers.g(62, 7);
+        layers.g(6, "Continuous");
+        layers.g(370, -3);
+        layers.g(390, PLOT_STYLE);
+    }
+    for l in &doc.layers {
+        record(&mut layers, &mut w, "LAYER", LAYER_TABLE, "AcDbLayerTableRecord");
+        layers.g(2, &l.name);
+        layers.g(70, 0);
+        let c = l.color.to_aci() as i32;
+        layers.g(62, if l.visible { c } else { -c });
+        layers.g(6, crate::dxf_write::layer_linetype(doc, l));
+        layers.g(370, -3);
+        layers.g(390, PLOT_STYLE);
+    }
+
+    let mut ltypes = Out(String::new());
+    for lt in &doc.linetypes {
+        record(&mut ltypes, &mut w, "LTYPE", LTYPE_TABLE, "AcDbLinetypeTableRecord");
+        crate::dxf_write::ltype_body(&mut ltypes, lt, true);
+    }
+
+    // Text styles; Standard always, with its template handle.
+    let mut styles = Out(String::new());
+    let has_standard = doc.styles.iter().any(|s| s.name.eq_ignore_ascii_case("Standard"));
+    let std_default = crate::doc::TextStyle::default();
+    let mut list: Vec<&crate::doc::TextStyle> = doc.styles.iter().collect();
+    if !has_standard {
+        list.insert(0, &std_default);
+    }
+    for st in &list {
+        let h = if st.name.eq_ignore_ascii_case("Standard") { STANDARD_STYLE.to_string() } else { w.handle() };
+        styles.g(0, "STYLE");
+        styles.g(5, h);
+        styles.g(330, STYLE_TABLE);
+        styles.g(100, "AcDbSymbolTableRecord");
+        styles.g(100, "AcDbTextStyleTableRecord");
+        styles.g(2, &st.name);
+        styles.g(70, 0);
+        styles.f(40, st.height);
+        styles.f(41, st.width);
+        styles.f(50, st.oblique.to_degrees());
+        styles.g(71, 0);
+        styles.f(42, doc.text_height);
+        styles.g(3, &st.font);
+        styles.g(4, &st.bigfont);
+    }
+
+    let mut appids = Out(String::new());
+    record(&mut appids, &mut w, "APPID", APPID_TABLE, "AcDbRegAppTableRecord");
+    appids.g(2, APP);
+    appids.g(70, 0);
+
+    // Dimension style sized for this drawing, close to how we draw.
+    let h = doc.suggested_text_height();
+    let mut dimstyle = Out(String::new());
+    dimstyle.g(0, "DIMSTYLE");
+    dimstyle.g(105, STANDARD_DIMSTYLE);
+    dimstyle.g(330, DIMSTYLE_TABLE);
+    dimstyle.g(100, "AcDbSymbolTableRecord");
+    dimstyle.g(100, "AcDbDimStyleTableRecord");
+    dimstyle.g(2, "Standard");
+    dimstyle.g(70, 0);
+    for (code, v) in [(40, 1.0), (41, h), (42, h * 0.35), (44, h * 0.7), (140, h), (147, h * 0.1)] {
+        dimstyle.f(code, v);
+    }
+    for (code, v) in [(73, 0), (74, 0), (77, 1), (78, 8), (271, 2), (272, 2)] {
+        dimstyle.g(code, v);
+    }
+    dimstyle.g(340, STANDARD_STYLE);
+
+    // The drawing's blocks: names first, so inserts can refer to them.
+    let mut blocks = Blocks { list: Vec::new(), names: std::collections::HashMap::new(), dims: 0 };
+    let defs = all_blocks(doc);
+    let mut unnamed = 0;
+    let mut records_of = Vec::new();
+    for b in &defs {
+        // Names starting with * are AutoCAD's own; ours get fresh ones.
+        let name = if b.name.starts_with('*') || b.name.is_empty() {
+            unnamed += 1;
+            format!("*U{unnamed}")
+        } else {
+            b.name.clone()
+        };
+        blocks.names.insert(block_key(b), name);
+        records_of.push(w.handle());
+    }
+    for (b, record) in defs.iter().zip(records_of) {
+        let mut body = Out(String::new());
+        for e in &b.ents {
+            entity(&mut body, &mut w, &mut blocks, doc, e, &record);
+        }
+        let name = blocks.names[&block_key(b)].clone();
+        blocks.list.push(AnonBlock { anonymous: name.starts_with('*'), name, record, body, base: b.base });
+    }
+    let mut ents = Out(String::new());
+    for e in &doc.entities {
+        entity(&mut ents, &mut w, &mut blocks, doc, e, MODEL_SPACE);
+    }
+    let blocks = blocks.list;
+
+    let mut records = Out(String::new());
+    let mut block_sec = Out(String::new());
+    for b in &blocks {
+        records.g(0, "BLOCK_RECORD");
+        records.g(5, &b.record);
+        records.g(330, BLOCK_TABLE);
+        records.g(100, "AcDbSymbolTableRecord");
+        records.g(100, "AcDbBlockTableRecord");
+        records.g(2, &b.name);
+        records.g(340, 0);
+        let bh = w.handle();
+        block_sec.g(0, "BLOCK");
+        block_sec.g(5, bh);
+        block_sec.g(330, &b.record);
+        block_sec.g(100, "AcDbEntity");
+        block_sec.g(8, "0");
+        block_sec.g(100, "AcDbBlockBegin");
+        block_sec.g(2, &b.name);
+        block_sec.g(70, if b.anonymous { 1 } else { 0 });
+        block_sec.p(10, b.base);
+        block_sec.g(3, &b.name);
+        block_sec.g(1, "");
+        block_sec.0.push_str(&b.body.0);
+        let eh = w.handle();
+        block_sec.g(0, "ENDBLK");
+        block_sec.g(5, eh);
+        block_sec.g(330, &b.record);
+        block_sec.g(100, "AcDbEntity");
+        block_sec.g(8, "0");
+        block_sec.g(100, "AcDbBlockEnd");
+    }
+
+    let point = |p: DVec3| {
+        let mut o = Out(String::new());
+        o.p(10, p);
+        o.0
+    };
+    let (lo, hi) = doc.bounds().unwrap_or((DVec3::ZERO, DVec3::ZERO));
+    let one = |code: i32, v: &str| {
+        let mut o = Out(String::new());
+        o.g(code, v);
+        o.0
+    };
+    let current = doc.layers.get(doc.current_layer).map(|l| l.name.as_str()).unwrap_or("0");
+    let current_style = doc.current_text_style().name;
+    let seed = format!("{:X}", w.next);
+    let out = TEMPLATE
+        .replace("{{EXTMIN}}", &point(lo))
+        .replace("{{EXTMAX}}", &point(hi))
+        .replace("{{TEXTSIZE}}", &{
+            let mut o = Out(String::new());
+            o.f(40, doc.text_height);
+            o.0
+        })
+        .replace("{{TEXTSTYLE}}", &one(7, &current_style))
+        .replace("{{CLAYER}}", &one(8, current))
+        .replace("{{HANDSEED}}", &one(5, &seed))
+        .replace("{{LTSCALE}}", &{
+            let mut o = Out(String::new());
+            o.f(40, doc.ltscale);
+            o.0
+        })
+        .replace("{{N_LTYPE}}", &(3 + doc.linetypes.len()).to_string())
+        .replace("{{T_LTYPE}}", &ltypes.0)
+        .replace("{{N_LAYER}}", &n_layers.to_string())
+        .replace("{{T_LAYER}}", &layers.0)
+        .replace("{{N_STYLE}}", &list.len().to_string())
+        .replace("{{T_STYLE}}", &styles.0)
+        .replace("{{N_APPID}}", "3")
+        .replace("{{T_APPID}}", &appids.0)
+        .replace("{{N_DIMSTYLE}}", "1")
+        .replace("{{T_DIMSTYLE}}", &dimstyle.0)
+        .replace("{{N_BLOCK_RECORD}}", &(2 + blocks.len()).to_string())
+        .replace("{{T_BLOCK_RECORD}}", &records.0)
+        .replace("{{BLOCKS}}", &block_sec.0)
+        .replace("{{ENTITIES}}", &ents.0);
+    debug_assert!(!out.contains("{{"), "template mark left unfilled");
+    encode_cp949(&out)
+}
+
+/// Start of a symbol table record.
+fn record(o: &mut Out, w: &mut W, kind: &str, table: &str, class: &str) {
+    o.g(0, kind);
+    o.g(5, w.handle());
+    o.g(330, table);
+    o.g(100, "AcDbSymbolTableRecord");
+    o.g(100, class);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{Color, Dim, Ellipse, MeshFace, PolyVertex};
+    use crate::geom;
+
+    fn ent(layer: usize, geom: Geom) -> Entity {
+        Entity::new(layer, EntColor::ByLayer, geom)
+    }
+
+    fn same_shape(a: &Geom, b: &Geom) {
+        let (sa, sb) = (geom::strips(a), geom::strips(b));
+        assert_eq!(sa.len(), sb.len(), "{}", a.kind_name());
+        for (x, y) in sa.iter().zip(&sb) {
+            assert_eq!(x.len(), y.len(), "{}", a.kind_name());
+            for (p, q) in x.iter().zip(y) {
+                assert!(p.distance(*q) < 1e-6, "{} {p} vs {q}", a.kind_name());
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_every_kind() {
+        let mut doc = Document::default();
+        let wall = doc.layer_index("벽체");
+        doc.layers[wall].color = Color::Aci(1);
+        let st = doc.current_text_style();
+        doc.entities.push(ent(wall, Geom::Line(DVec3::ZERO, DVec3::new(10.0, 0.0, 0.0))));
+        doc.entities.push(ent(0, Geom::Arc { center: DVec3::new(1.0, 2.0, 3.0), radius: 4.0, start: 0.5, end: 2.0, normal: DVec3::new(0.0, -1.0, 0.0) }));
+        doc.entities.push(ent(
+            0,
+            Geom::Polyline {
+                verts: vec![PolyVertex { pos: DVec3::new(0.0, 0.0, 2.0), bulge: 1.0 }, PolyVertex { pos: DVec3::new(2.0, 0.0, 2.0), bulge: 0.0 }],
+                normal: DVec3::Z,
+                closed: false,
+            },
+        ));
+        doc.entities.push(ent(0, Geom::Ellipse(Box::new(Ellipse { center: DVec3::new(5.0, 5.0, 0.0), major: DVec3::new(3.0, 1.0, 0.0), ratio: 0.4, start: 0.3, end: 4.0, normal: DVec3::Z }))));
+        let mut t = crate::doc::Text::new("주의사항\n⌀300 {괄호} \\끝".into(), DVec3::new(1.0, 9.0, 0.0), 2.5, &st);
+        t.mtext = true;
+        t.wrap = 40.0;
+        t.rotation = 0.25;
+        t.valign = 3;
+        doc.entities.push(ent(wall, Geom::Text(Box::new(t))));
+        let mut h = crate::hatch::new_hatch(vec![vec![DVec3::ZERO, DVec3::new(20.0, 0.0, 0.0), DVec3::new(20.0, 10.0, 0.0), DVec3::new(0.0, 10.0, 0.0)]], DVec3::Z, "ANSI37", 2.0, 0.3);
+        h.origin = DVec3::ZERO;
+        doc.entities.push(ent(0, Geom::Hatch(Box::new(h))));
+        doc.entities.push(ent(
+            0,
+            Geom::Dim(Box::new(Dim {
+                kind: DimKind::Linear,
+                a: DVec3::ZERO,
+                b: DVec3::new(30.0, 5.0, 0.0),
+                c: DVec3::ZERO,
+                at: DVec3::new(15.0, -8.0, 0.0),
+                angle: 0.0,
+                normal: DVec3::Z,
+                text: "<> 완성".into(),
+                height: 2.5,
+                style: st.name.clone(),
+                font: st.font.clone(),
+                bigfont: st.bigfont.clone(),
+            })),
+        ));
+        let cube = geom::make_box(DVec3::ZERO, DVec3::new(1.0, 1.0, 0.0), DVec3::Z, 1.0);
+        doc.entities.push(ent(0, cube));
+        doc.entities.push(ent(0, Geom::Mesh(vec![MeshFace { pts: [DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Y], hidden: 2 }])));
+
+        let (back, report) = crate::dxf::load(&write(&doc)).unwrap();
+        assert!(report.unsupported.is_empty(), "{:?}", report.unsupported);
+        assert_eq!(back.entities.len(), doc.entities.len());
+        assert_eq!(back.layers[back.entities[0].layer].name, "벽체");
+        for (a, b) in doc.entities.iter().zip(&back.entities) {
+            assert_eq!(a.geom.kind_name(), b.geom.kind_name());
+            match (&a.geom, &b.geom) {
+                (Geom::Text(x), Geom::Text(y)) => {
+                    assert_eq!(x.text, y.text);
+                    assert!((x.rotation - y.rotation).abs() < 1e-9);
+                    assert_eq!((x.halign, x.valign, x.wrap), (y.halign, y.valign, y.wrap));
+                }
+                (Geom::Hatch(x), Geom::Hatch(y)) => {
+                    assert_eq!(x.pattern, y.pattern);
+                    assert!((x.scale - y.scale).abs() < 1e-9 && (x.angle - y.angle).abs() < 1e-9);
+                    // Same lines drawn.
+                    let (lx, ly) = (crate::hatch::layout(x), crate::hatch::layout(y));
+                    assert_eq!(lx.strokes.len(), ly.strokes.len());
+                }
+                (Geom::Dim(x), Geom::Dim(y)) => {
+                    assert_eq!(x.text, y.text);
+                    assert_eq!(x.height, y.height);
+                    same_shape(&a.geom, &b.geom);
+                }
+                _ => same_shape(&a.geom, &b.geom),
+            }
+        }
+    }
+
+    #[test]
+    fn spline_round_trip() {
+        let mut doc = Document::default();
+        let ctrl = vec![DVec3::ZERO, DVec3::new(1.0, 2.0, 0.0), DVec3::new(3.0, -1.0, 0.0), DVec3::new(4.0, 1.0, 0.0)];
+        let sp = Spline { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], ctrl, weights: Vec::new(), fit: Vec::new(), closed: false };
+        doc.entities.push(ent(0, Geom::Spline(Box::new(sp))));
+        let fit = Spline { degree: 3, knots: Vec::new(), ctrl: Vec::new(), weights: Vec::new(), fit: vec![DVec3::ZERO, DVec3::X, DVec3::new(2.0, 1.0, 0.0)], closed: false };
+        doc.entities.push(ent(0, Geom::Spline(Box::new(fit))));
+        let (back, _) = crate::dxf::load(&write(&doc)).unwrap();
+        same_shape(&doc.entities[0].geom, &back.entities[0].geom);
+        // Fit points only: written as the curve we draw through them.
+        same_shape(&doc.entities[1].geom, &back.entities[1].geom);
+        // That curve passes through every fit point and is smooth there.
+        let pts = geom::strips(&doc.entities[1].geom).remove(0);
+        let off_curve = |f: DVec3| {
+            pts.windows(2)
+                .map(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    let t = ((f - a).dot(b - a) / (b - a).length_squared()).clamp(0.0, 1.0);
+                    f.distance(a + (b - a) * t)
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for f in [DVec3::ZERO, DVec3::X, DVec3::new(2.0, 1.0, 0.0)] {
+            assert!(off_curve(f) < 1e-3, "{f}: {}", off_curve(f));
+        }
+        assert!(pts.len() > 10);
+    }
+
+    #[test]
+    fn keeps_angular_and_radial_dimensions() {
+        let mut doc = Document::default();
+        let st = doc.current_text_style();
+        let base = Dim {
+            kind: DimKind::Angular,
+            a: DVec3::new(10.0, 0.0, 0.0),
+            b: DVec3::new(0.0, 10.0, 0.0),
+            c: DVec3::new(1.0, 1.0, 0.0),
+            at: DVec3::new(6.0, 6.0, 0.0),
+            angle: 0.0,
+            normal: DVec3::Z,
+            text: String::new(),
+            height: 2.5,
+            style: st.name.clone(),
+            font: st.font.clone(),
+            bigfont: st.bigfont.clone(),
+        };
+        for kind in [DimKind::Angular, DimKind::Radius, DimKind::Diameter] {
+            doc.entities.push(ent(0, Geom::Dim(Box::new(Dim { kind, ..base.clone() }))));
+        }
+        let (back, _) = crate::dxf::load(&write(&doc)).unwrap();
+        for (a, b) in doc.entities.iter().zip(&back.entities) {
+            let (Geom::Dim(x), Geom::Dim(y)) = (&a.geom, &b.geom) else { panic!("{}", b.geom.kind_name()) };
+            assert_eq!(x, y);
+        }
+        // R12 keeps the picture.
+        let (old, _) = crate::dxf::load(&crate::dxf_write::write_r12(&doc)).unwrap();
+        assert!(!old.entities.is_empty());
+    }
+
+    #[test]
+    fn keeps_construction_lines() {
+        let mut doc = Document::default();
+        let d = DVec3::new(1.0, 1.0, 0.0).normalize();
+        doc.entities.push(ent(0, Geom::XLine { base: DVec3::new(5.0, 6.0, 0.0), dir: d, ray: false }));
+        doc.entities.push(ent(0, Geom::XLine { base: DVec3::ZERO, dir: DVec3::Y, ray: true }));
+        let (back, report) = crate::dxf::load(&write(&doc)).unwrap();
+        assert!(report.unsupported.is_empty());
+        let Geom::XLine { base, dir, ray: false } = back.entities[0].geom else { panic!() };
+        assert!(base.distance(DVec3::new(5.0, 6.0, 0.0)) < 1e-9 && dir.distance(d) < 1e-9);
+        assert!(matches!(back.entities[1].geom, Geom::XLine { ray: true, .. }));
+        // R12 gets long lines in their place.
+        let (old, _) = crate::dxf::load(&crate::dxf_write::write_r12(&doc)).unwrap();
+        assert!(old.entities.iter().all(|e| matches!(e.geom, Geom::Line(..))));
+    }
+
+    #[test]
+    fn keeps_linetypes() {
+        let mut doc = Document::default();
+        doc.ltscale = 50.0;
+        doc.ensure_linetype("CENTER");
+        doc.ensure_linetype("HIDDEN");
+        let axis = doc.layer_index("중심선");
+        doc.layers[axis].linetype = "CENTER".into();
+        doc.entities.push(ent(axis, Geom::Line(DVec3::ZERO, DVec3::new(100.0, 0.0, 0.0))));
+        let mut hidden = ent(0, Geom::Circle { center: DVec3::ZERO, radius: 5.0, normal: DVec3::Z });
+        hidden.linetype = "HIDDEN".into();
+        hidden.ltscale = 0.5;
+        doc.entities.push(hidden);
+        // A name the drawing does not define is written as BYLAYER.
+        let mut stray = ent(0, Geom::Point(DVec3::ZERO));
+        stray.linetype = "NOSUCH".into();
+        doc.entities.push(stray);
+
+        // R12 has no per-entity linetype scale.
+        for (bytes, r2000) in [(write(&doc), true), (crate::dxf_write::write_r12(&doc), false)] {
+            let (back, _) = crate::dxf::load(&bytes).unwrap();
+            assert_eq!(back.ltscale, 50.0);
+            assert_eq!(back.linetype("CENTER").unwrap().dashes, doc.linetype("CENTER").unwrap().dashes);
+            let l = back.layers.iter().find(|l| l.name == "중심선").unwrap();
+            assert_eq!(l.linetype, "CENTER");
+            assert_eq!(back.entities[1].linetype, "HIDDEN");
+            assert_eq!(back.entities[1].ltscale, if r2000 { 0.5 } else { 1.0 });
+            assert_eq!(back.entities[2].linetype, "");
+            assert!(back.pattern("", back.entities[0].layer).is_some());
+        }
+    }
+
+    #[test]
+    fn keeps_attribute_definitions() {
+        let mut doc = Document::default();
+        let st = doc.current_text_style();
+        let def = |tag: &str, prompt: &str, value: &str, y: f64, flags: u8| {
+            let mut text = crate::doc::Text::new(value.into(), DVec3::new(1.0, y, 0.0), 2.5, &st);
+            text.halign = 1;
+            text.valign = 2;
+            ent(0, Geom::AttDef(Box::new(crate::doc::AttDef { tag: tag.into(), prompt: prompt.into(), text, flags })))
+        };
+        let ents = vec![
+            ent(0, Geom::Line(DVec3::ZERO, DVec3::new(50.0, 0.0, 0.0))),
+            def("도면명", "도면 이름을 입력", "무제", 2.0, 0),
+            def("작성자", "", "", 6.0, crate::doc::ATT_INVISIBLE),
+            def("회사", "", "뚝딱", 10.0, crate::doc::ATT_CONSTANT),
+        ];
+        let block = std::sync::Arc::new(crate::doc::Block { name: "표제".into(), base: DVec3::ZERO, ents });
+        doc.blocks.push(block.clone());
+        let mut ins = crate::doc::Insert::new(block, DVec3::new(100.0, 0.0, 0.0));
+        crate::block::sync_attribs(&mut ins);
+        ins.attribs[0].text.text = "배치도".into();
+        doc.entities.push(ent(0, Geom::Insert(Box::new(ins))));
+
+        let (back, report) = crate::dxf::load(&write(&doc)).unwrap();
+        assert!(report.unsupported.is_empty());
+        let Geom::Insert(b) = &back.entities[0].geom else { panic!() };
+        let defs: Vec<&crate::doc::AttDef> = b.block.ents.iter().filter_map(|e| if let Geom::AttDef(a) = &e.geom { Some(&**a) } else { None }).collect();
+        assert_eq!(defs.len(), 3);
+        assert_eq!((defs[0].tag.as_str(), defs[0].prompt.as_str(), defs[0].text.text.as_str()), ("도면명", "도면 이름을 입력", "무제"));
+        assert_eq!((defs[0].text.halign, defs[0].text.valign), (1, 2));
+        assert_eq!(defs[1].flags, crate::doc::ATT_INVISIBLE);
+        assert!(defs[2].constant());
+        // Values: the typed one, and the hidden one kept but not drawn.
+        assert_eq!(b.attribs.len(), 2);
+        assert_eq!(b.attribs[0].text.text, "배치도");
+        assert!(b.attribs[1].invisible);
+        let shown: Vec<String> = crate::block::leaves(b).into_iter().filter_map(|l| if let Geom::Text(t) = l.geom { Some(t.text) } else { None }).collect();
+        assert_eq!(shown, ["뚝딱", "배치도"]);
+        // R12: opened up, so only what shows.
+        let (old, _) = crate::dxf::load(&crate::dxf_write::write_r12(&doc)).unwrap();
+        let texts: Vec<String> = old.entities.iter().filter_map(|e| if let Geom::Text(t) = &e.geom { Some(t.text.clone()) } else { None }).collect();
+        assert_eq!(texts, ["뚝딱", "배치도"]);
+    }
+
+    #[test]
+    fn keeps_blocks_and_attributes() {
+        use crate::doc::{Attrib, Block, Insert};
+        use std::sync::Arc;
+        let mut doc = Document::default();
+        let wall = doc.layer_index("벽체");
+        let st = doc.current_text_style();
+        let door = Arc::new(Block {
+            name: "문900".into(),
+            base: DVec3::new(1.0, 1.0, 0.0),
+            ents: vec![
+                ent(0, Geom::Line(DVec3::new(1.0, 1.0, 0.0), DVec3::new(10.0, 1.0, 0.0))),
+                Entity::new(wall, EntColor::Color(Color::Aci(3)), Geom::Arc { center: DVec3::new(1.0, 1.0, 0.0), radius: 9.0, start: 0.0, end: 1.5, normal: DVec3::Z }),
+            ],
+        });
+        // A block holding another block, and one nobody inserts.
+        let pair = Arc::new(Block { name: "문쌍".into(), base: DVec3::ZERO, ents: vec![ent(wall, Geom::Insert(Box::new(Insert::new(door.clone(), DVec3::new(20.0, 0.0, 0.0)))))] });
+        let spare = Arc::new(Block { name: "*U7".into(), base: DVec3::ZERO, ents: vec![ent(0, Geom::Point(DVec3::X))] });
+        doc.blocks = vec![door.clone(), pair.clone(), spare];
+        let mut ins = Insert::new(door.clone(), DVec3::new(50.0, 5.0, 0.0));
+        ins.scale = DVec3::new(-2.0, 2.0, 1.0);
+        ins.rotation = 0.5;
+        ins.attribs.push(Attrib { tag: "번호".into(), text: crate::doc::Text::new("D-01".into(), DVec3::new(52.0, 3.0, 0.0), 2.5, &st), invisible: false });
+        doc.entities.push(Entity::new(wall, EntColor::Color(Color::Aci(1)), Geom::Insert(Box::new(ins))));
+        doc.entities.push(ent(0, Geom::Insert(Box::new(Insert::new(pair, DVec3::ZERO)))));
+
+        let (back, report) = crate::dxf::load(&write(&doc)).unwrap();
+        assert!(report.unsupported.is_empty(), "{:?}", report.unsupported);
+        assert_eq!(back.entities.len(), 2);
+        // Unused anonymous blocks are AutoCAD's leftovers: not read back.
+        assert_eq!(back.blocks.len(), 2, "{:?}", back.blocks.iter().map(|b| &b.name).collect::<Vec<_>>());
+        for (a, b) in doc.entities.iter().zip(&back.entities) {
+            let (Geom::Insert(x), Geom::Insert(y)) = (&a.geom, &b.geom) else { panic!() };
+            assert_eq!(x.block.name, y.block.name);
+            assert_eq!(x.attribs.len(), y.attribs.len());
+            for (p, q) in x.attribs.iter().zip(&y.attribs) {
+                assert_eq!((&p.tag, &p.text.text), (&q.tag, &q.text.text));
+            }
+            same_shape(&a.geom, &b.geom);
+            // Pieces keep their own layers and colours.
+            let (lx, ly) = (crate::block::leaves(x), crate::block::leaves(y));
+            for (p, q) in lx.iter().zip(&ly) {
+                assert_eq!((p.layer.map(|l| &doc.layers[l].name), p.color), (q.layer.map(|l| &back.layers[l].name), q.color));
+            }
+        }
+        // The nested insert shares the definition the top-level one uses.
+        let (Geom::Insert(top), Geom::Insert(pair)) = (&back.entities[0].geom, &back.entities[1].geom) else { panic!() };
+        let Geom::Insert(inner) = &pair.block.ents[0].geom else { panic!() };
+        assert!(Arc::ptr_eq(&top.block, &inner.block));
+    }
+}
