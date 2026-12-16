@@ -50,6 +50,7 @@ const ANNOTATE: &[Tool] = &[
     t(Icon::DimAngular, "각도", "DIMANGULAR", "DAN"),
     t(Icon::DimRadius, "반지름", "DIMRADIUS", "DRA"),
     t(Icon::DimDiameter, "지름", "DIMDIAMETER", "DDI"),
+    t(Icon::Tolerance, "공차", "TOLERANCE", "TOL"),
 ];
 const BLOCKS: &[Tool] = &[
     t(Icon::Block, "만들기", "BLOCK", "B"),
@@ -71,7 +72,13 @@ const MODIFY: &[Tool] = &[
     t(Icon::Chamfer, "모따기", "CHAMFER", "CHA"),
     t(Icon::Erase, "지우기", "ERASE", "E"),
 ];
-const SOLID: &[Tool] = &[t(Icon::Box, "상자", "BOX", "BOX"), t(Icon::Extrude, "돌출", "EXTRUDE", "EXT")];
+const SOLID: &[Tool] = &[
+    t(Icon::Box, "상자", "BOX", "BOX"),
+    t(Icon::Extrude, "돌출", "EXTRUDE", "EXT"),
+    t(Icon::Union, "합집합", "UNION", "UNI"),
+    t(Icon::Subtract, "차집합", "SUBTRACT", "SU"),
+    t(Icon::Intersect, "교집합", "INTERSECT", "IN"),
+];
 
 /// Standard colours offered in the colour pickers.
 const STD_COLORS: &[(u8, &str)] = &[(1, "빨강"), (2, "노랑"), (3, "초록"), (4, "하늘"), (5, "파랑"), (6, "자홍"), (7, "흰색"), (8, "회색"), (9, "밝은 회색")];
@@ -799,7 +806,35 @@ impl App {
         egui::Grid::new(("geom_props", i)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| match &mut g {
             Geom::Insert(ins) => {
                 let before = ins.matrix();
-                ro(ui, "블록 이름", ins.block.name.clone());
+                // A frozen copy of a dynamic block goes by the dynamic block's name.
+                match &ins.block.source {
+                    Some(src) => ro(ui, "블록 이름", format!("{} (동적)", src.name)),
+                    None if ins.block.vis.is_some() => ro(ui, "블록 이름", format!("{} (동적)", ins.block.name)),
+                    None => ro(ui, "블록 이름", ins.block.name.clone()),
+                }
+                // Dynamic blocks: pick the visibility state.
+                let dynamic = if ins.block.vis.is_some() { Some((ins.block.clone(), Some(ins.state))) } else { ins.block.source.clone().map(|s| { let cur = crate::block::guess_state(&s, &ins.block); (s, cur) }) };
+                if let Some((src, cur)) = dynamic
+                    && let Some(v) = src.vis.clone()
+                {
+                    ui.label(if v.name.is_empty() { "가시성 상태".to_string() } else { v.name.clone() }).on_hover_text("동적 블록의 가시성 상태");
+                    let mut pick = cur;
+                    egui::ComboBox::from_id_salt(("vis_state", i)).width(150.0).selected_text(cur.and_then(|k| v.states.get(k)).map_or("(바뀐 상태)", |s| s.as_str())).show_ui(ui, |ui| {
+                        for (k, name) in v.states.iter().enumerate() {
+                            ui.selectable_value(&mut pick, Some(k), name);
+                        }
+                    });
+                    ui.end_row();
+                    if let Some(k) = pick
+                        && pick != cur
+                    {
+                        if !std::sync::Arc::ptr_eq(&ins.block, &src) {
+                            crate::block::switch_block(ins, src.clone());
+                        }
+                        ins.state = k;
+                        changed = Some(9_004);
+                    }
+                }
                 num(ui, "삽입점 X", &mut ins.pos.x, &mut changed);
                 num(ui, "삽입점 Y", &mut ins.pos.y, &mut changed);
                 num(ui, "삽입점 Z", &mut ins.pos.z, &mut changed);
@@ -824,7 +859,7 @@ impl App {
                         }
                     }
                 }
-                ro(ui, "블록 안 객체", ins.block.ents.len().to_string());
+                ro(ui, "블록 안 객체", ins.shown().count().to_string());
                 for (k, a) in ins.attribs.iter_mut().enumerate() {
                     ui.label(&a.tag);
                     if ui.add(egui::TextEdit::singleline(&mut a.text.text).desired_width(160.0).id_salt(("attrib", i, k))).changed() {
@@ -859,6 +894,36 @@ impl App {
             }
             Geom::Wipeout(pts) => {
                 ro(ui, "꼭짓점", pts.len().to_string());
+            }
+            Geom::Tolerance(t) => {
+                use crate::tolerance::{SYMBOLS, first_row, set_first_row};
+                let (mut sym, mut tol, datums) = first_row(&t.text);
+                let mut datums = datums.join(" ");
+                let before = (sym, tol.clone(), datums.clone());
+                ui.label("기호");
+                let name = |c: Option<char>| c.and_then(|c| SYMBOLS.iter().find(|s| s.0 == c)).map_or("없음", |s| s.1);
+                egui::ComboBox::from_id_salt(("tol_sym", i)).selected_text(name(sym)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut sym, None, "없음");
+                    for (c, n, _) in SYMBOLS {
+                        ui.selectable_value(&mut sym, Some(*c), *n);
+                    }
+                });
+                ui.end_row();
+                ui.label("공차");
+                ui.add(egui::TextEdit::singleline(&mut tol).desired_width(150.0)).on_hover_text("Ø = 지름, (M) (L) (S) (P) = 재료 조건 등");
+                ui.end_row();
+                ui.label("데이텀");
+                ui.add(egui::TextEdit::singleline(&mut datums).desired_width(150.0)).on_hover_text("띄어쓰기로 구분, 최대 3개 (예: A B(M) C)");
+                ui.end_row();
+                if (sym, tol.clone(), datums.clone()) != before {
+                    let ds: Vec<String> = datums.split_whitespace().map(str::to_string).collect();
+                    t.text = set_first_row(&t.text, sym, &tol, &ds);
+                    changed = Some(9_003);
+                }
+                num(ui, "높이", &mut t.height, &mut changed);
+                num(ui, "위치 X", &mut t.pos.x, &mut changed);
+                num(ui, "위치 Y", &mut t.pos.y, &mut changed);
+                num(ui, "위치 Z", &mut t.pos.z, &mut changed);
             }
             Geom::XLine { base, dir, .. } => {
                 num(ui, "기준점 X", &mut base.x, &mut changed);
@@ -935,6 +1000,19 @@ impl App {
             }
             Geom::Mesh(f) => {
                 ro(ui, "면 수", f.len().to_string());
+            }
+            Geom::Solid(s) => {
+                if s.kind == crate::doc::SolidKind::Region {
+                    ro(ui, "면적", fmt(s.area()));
+                } else {
+                    ro(ui, "부피", fmt(s.volume().abs()));
+                    ro(ui, "겉넓이", fmt(s.area()));
+                }
+                let (lo, hi) = s.mesh.pos.iter().fold((DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)), |(a, b), p| (a.min(*p), b.max(*p)));
+                if lo.x <= hi.x {
+                    ro(ui, "크기", format!("{} × {} × {}", fmt(hi.x - lo.x), fmt(hi.y - lo.y), fmt(hi.z - lo.z)));
+                }
+                ro(ui, "모서리 수", s.mesh.edges.len().to_string());
             }
             Geom::Ellipse(e) => {
                 num(ui, "중심 X", &mut e.center.x, &mut changed);
@@ -1686,9 +1764,11 @@ impl App {
                         ("속성 정의", "ATT (태그, 프롬프트, 기본값, 위치)"),
                         ("블록 기준점 바꾸기 (블록 편집기 안)", "BASE"),
                         ("가림 영역", "WIPEOUT · WO (점을 찍고 Enter)"),
+                        ("기하 공차", "TOL (기호 → 공차 → 데이텀 → 위치)"),
                         ("이미지 붙이기", "IMAGEATTACH · IM (파일 → 삽입점 → 폭)"),
                         ("지우기", "E · Delete"),
                         ("3D 상자 / 돌출", "BOX · EXT"),
+                        ("합집합 / 차집합 / 교집합", "UNI · SU (남길 것 → 뺄 것) · IN"),
                         ("좌표 입력", "100,50  ·  @30,0  ·  @50<45"),
                         ("거리 직접 입력", "커서 방향으로 숫자 입력"),
                         ("확인 / 반복", "Enter · Space · 오른쪽 클릭"),

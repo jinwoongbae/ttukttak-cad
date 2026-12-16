@@ -761,6 +761,26 @@ fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entit
         }
         Geom::Spline(sp) => spline(o, w, ms, layer, c, sp),
         Geom::Hatch(h) => hatch(o, w, ms, layer, c, h),
+        Geom::Tolerance(t) => {
+            head(o, w, "TOLERANCE", ms, layer, c);
+            o.g(100, "AcDbFcf");
+            o.g(3, "Standard");
+            o.p(10, t.pos);
+            o.g(1, &t.text);
+            if t.normal.normalize_or(DVec3::Z).distance(DVec3::Z) > 1e-12 {
+                o.p(210, t.normal);
+            }
+            o.p(11, t.dir);
+            // Its own text height, as a style override.
+            o.g(1001, "ACAD");
+            o.g(1000, "DSTYLE");
+            o.g(1002, "{");
+            for (var, v) in [(140, t.height), (147, t.height * 0.25)] {
+                o.g(1070, var);
+                o.f(1040, v);
+            }
+            o.g(1002, "}");
+        }
         Geom::Dim(d) => dimension(o, w, blocks, ms, layer, c, d),
         Geom::Mesh(faces) if faces.len() == 1 => {
             let f = &faces[0];
@@ -774,10 +794,59 @@ fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entit
             }
         }
         Geom::Mesh(faces) => polyface(o, w, ms, layer, c, faces),
+        Geom::Solid(s) => match solid_sat(s) {
+            Some(lines) => {
+                head(o, w, s.kind.dxf(), ms, layer, c);
+                o.g(100, "AcDbModelerGeometry");
+                o.g(70, 1);
+                // Encrypted, a group of at most 255 characters each; longer
+                // lines go on in group 3.
+                for l in lines {
+                    let enc: Vec<char> = crate::acis::encrypt(&l).chars().collect();
+                    let mut start = 0;
+                    let mut code = 1;
+                    loop {
+                        let mut end = (start + 255).min(enc.len());
+                        // Keep a "^ " pair together.
+                        if end < enc.len() && end > start + 1 && enc[end - 1] == '^' {
+                            end -= 1;
+                        }
+                        o.g(code, enc[start..end].iter().collect::<String>());
+                        code = 3;
+                        start = end;
+                        if start >= enc.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Open surfaces and the like: their faces.
+            None => polyface(o, w, ms, layer, c, &crate::solid::as_mesh_faces(s)),
+        },
     }
 }
 
+/// The ACIS text to write for a solid: as read (moved by a transform if
+/// it has been), or made from its triangles.
+fn solid_sat(s: &crate::doc::Solid) -> Option<Vec<String>> {
+    if let Some(sat) = &s.sat
+        && crate::acis::sat_version(&sat[0]).is_some_and(|v| v < 700)
+    {
+        if s.moved == glam::DMat4::IDENTITY {
+            return Some((**sat).clone());
+        }
+        if let Some(moved) = crate::acis::with_transform(sat, s.moved) {
+            return Some(moved);
+        }
+    }
+    let (pos, tris) = crate::solid::closed_mesh(&Geom::Solid(Box::new(s.clone())))?;
+    crate::acis::write_sat(&pos, &tris)
+}
+
 pub fn write(doc: &Document) -> Vec<u8> {
+    // Dynamic blocks' states, frozen into blocks of their own.
+    let baked = crate::block::bake_states(doc);
+    let doc = baked.as_ref().unwrap_or(doc);
     let mut w = W { next: FIRST_HANDLE, lt: None, ltscale: 1.0, images: Vec::new(), wipeouts: false };
 
     // Layers; layer 0 must exist.
@@ -1188,6 +1257,25 @@ mod tests {
     }
 
     #[test]
+    fn keeps_tolerance_frames() {
+        let mut doc = Document::default();
+        let code = "{\\Fgdt;j}%%v{\\Fgdt;n}0.05{\\Fgdt;m}%%v%%vA%%vB%%v^J{\\Fgdt;r}%%v0.1";
+        let dir = DVec3::new(0.0, 1.0, 0.0);
+        doc.entities.push(ent(0, Geom::Tolerance(Box::new(crate::doc::Tolerance { text: code.into(), pos: DVec3::new(10.0, 20.0, 0.0), dir, normal: DVec3::Z, height: 3.5 }))));
+        let (back, report) = crate::dxf::load(&write(&doc)).unwrap();
+        assert!(report.unsupported.is_empty(), "{:?}", report.unsupported);
+        let Geom::Tolerance(t) = &back.entities[0].geom else { panic!("{}", back.entities[0].geom.kind_name()) };
+        assert_eq!(t.text, code);
+        assert_eq!(t.height, 3.5);
+        assert!(t.pos.distance(DVec3::new(10.0, 20.0, 0.0)) < 1e-12 && t.dir.distance(dir) < 1e-12);
+        // R12: a block of lines and text in its place.
+        let (old, _) = crate::dxf::load(&crate::dxf_write::write_r12(&doc)).unwrap();
+        let Geom::Insert(i) = &old.entities[0].geom else { panic!() };
+        let texts: Vec<String> = crate::block::leaves(i).into_iter().filter_map(|l| if let Geom::Text(t) = l.geom { Some(t.text) } else { None }).collect();
+        assert_eq!(texts, ["0.05", "A", "B", "0.1"]);
+    }
+
+    #[test]
     fn keeps_images_and_wipeouts() {
         let mut doc = Document::default();
         let img = |pos: DVec3, clip: Option<Vec<DVec2>>| crate::doc::Image { path: r"C:\도면\사진 1.png".into(), pos, u: DVec3::new(0.5, 0.0, 0.0), v: DVec3::new(0.0, 0.5, 0.0), size: [200.0, 100.0], clip };
@@ -1197,7 +1285,7 @@ mod tests {
         let tri = vec![DVec2::new(20.0, 10.0), DVec2::new(180.0, 10.0), DVec2::new(100.0, 95.0)];
         doc.entities.push(ent(0, Geom::Image(Box::new(img(DVec3::new(0.0, 80.0, 0.0), Some(tri.clone()))))));
         // One in a block, so its definition is shared from the blocks section.
-        let block = std::sync::Arc::new(crate::doc::Block { name: "사진틀".into(), base: DVec3::ZERO, ents: vec![ent(0, Geom::Image(Box::new(img(DVec3::ZERO, None))))] });
+        let block = std::sync::Arc::new(crate::doc::Block::new("사진틀", DVec3::ZERO, vec![ent(0, Geom::Image(Box::new(img(DVec3::ZERO, None))))]));
         doc.blocks.push(block.clone());
         doc.entities.push(ent(0, Geom::Insert(Box::new(crate::doc::Insert::new(block, DVec3::new(300.0, 0.0, 0.0))))));
         doc.wipeout_frame = false;
@@ -1242,7 +1330,7 @@ mod tests {
             def("작성자", "", "", 6.0, crate::doc::ATT_INVISIBLE),
             def("회사", "", "뚝딱", 10.0, crate::doc::ATT_CONSTANT),
         ];
-        let block = std::sync::Arc::new(crate::doc::Block { name: "표제".into(), base: DVec3::ZERO, ents });
+        let block = std::sync::Arc::new(crate::doc::Block::new("표제", DVec3::ZERO, ents));
         doc.blocks.push(block.clone());
         let mut ins = crate::doc::Insert::new(block, DVec3::new(100.0, 0.0, 0.0));
         crate::block::sync_attribs(&mut ins);
@@ -1284,10 +1372,12 @@ mod tests {
                 ent(0, Geom::Line(DVec3::new(1.0, 1.0, 0.0), DVec3::new(10.0, 1.0, 0.0))),
                 Entity::new(wall, EntColor::Color(Color::Aci(3)), Geom::Arc { center: DVec3::new(1.0, 1.0, 0.0), radius: 9.0, start: 0.0, end: 1.5, normal: DVec3::Z }),
             ],
+            vis: None,
+            source: None,
         });
         // A block holding another block, and one nobody inserts.
-        let pair = Arc::new(Block { name: "문쌍".into(), base: DVec3::ZERO, ents: vec![ent(wall, Geom::Insert(Box::new(Insert::new(door.clone(), DVec3::new(20.0, 0.0, 0.0)))))] });
-        let spare = Arc::new(Block { name: "*U7".into(), base: DVec3::ZERO, ents: vec![ent(0, Geom::Point(DVec3::X))] });
+        let pair = Arc::new(Block::new("문쌍", DVec3::ZERO, vec![ent(wall, Geom::Insert(Box::new(Insert::new(door.clone(), DVec3::new(20.0, 0.0, 0.0)))))]));
+        let spare = Arc::new(Block::new("*U7", DVec3::ZERO, vec![ent(0, Geom::Point(DVec3::X))]));
         doc.blocks = vec![door.clone(), pair.clone(), spare];
         let mut ins = Insert::new(door.clone(), DVec3::new(50.0, 5.0, 0.0));
         ins.scale = DVec3::new(-2.0, 2.0, 1.0);

@@ -27,6 +27,7 @@ pub enum Icon {
     AttDef,
     Wipeout,
     Image,
+    Tolerance,
     Explode,
     Move,
     Copy,
@@ -41,6 +42,9 @@ pub enum Icon {
     Erase,
     Box,
     Extrude,
+    Union,
+    Subtract,
+    Intersect,
     ViewTop,
     ViewFront,
     ViewRight,
@@ -227,6 +231,17 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             }
             poly(&[(7.0, 8.0), (17.0, 8.0), (17.0, 19.0), (7.0, 19.0)], true, thin);
         }
+        Icon::Tolerance => {
+            // A feature control frame: position symbol | value | datum.
+            poly(&[(2.0, 8.0), (22.0, 8.0), (22.0, 16.0), (2.0, 16.0)], true, st);
+            line(at(8.5, 8.0), at(8.5, 16.0));
+            line(at(17.0, 8.0), at(17.0, 16.0));
+            p.circle_stroke(at(5.25, 12.0), 1.6 * s, thin);
+            line(at(3.3, 12.0), at(7.2, 12.0));
+            line(at(5.25, 10.0), at(5.25, 14.0));
+            line(at(10.5, 12.0), at(15.0, 12.0));
+            poly(&[(18.2, 14.5), (19.5, 9.5), (20.8, 14.5)], false, thin);
+        }
         Icon::Image => {
             // A picture: frame, sun and hills.
             poly(&[(3.0, 5.0), (21.0, 5.0), (21.0, 19.0), (3.0, 19.0)], true, st);
@@ -334,6 +349,40 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             }
             line(at(12.0, 15.5), at(12.0, 7.0));
             arrow_head(at(12.0, 5.5), vec2(0.0, -1.0));
+        }
+        Icon::Union | Icon::Subtract | Icon::Intersect => {
+            // Two overlapping discs; what the operation keeps is filled.
+            let (a, b, r) = (pos2(9.0, 12.0), pos2(15.0, 12.0), 6.0f32);
+            let soft = color.gamma_multiply(0.45);
+            let disc = |c: Pos2| -> Vec<Pos2> { (0..40).map(|i| { let t = TAU * i as f32 / 40.0; at(c.x + r * t.cos(), c.y + r * t.sin()) }).collect() };
+            // The lens where they overlap: x = 12, half height sqrt(r² - 9).
+            let hh = (r * r - 9.0).sqrt();
+            let half = (hh / r).asin();
+            let lens: Vec<Pos2> = (0..=16)
+                .map(|i| { let t = -half + 2.0 * half * i as f32 / 16.0; at(a.x + r * t.cos(), a.y + r * t.sin()) })
+                .chain((0..=16).map(|i| { let t = PI - half + 2.0 * half * i as f32 / 16.0; at(b.x + r * t.cos(), b.y + r * t.sin()) }))
+                .collect();
+            match icon {
+                Icon::Union => {
+                    p.add(Shape::convex_polygon(disc(a), soft, Stroke::NONE));
+                    p.add(Shape::convex_polygon(disc(b), soft, Stroke::NONE));
+                    arc(a.x, a.y, r, half, TAU - half, st);
+                    arc(b.x, b.y, r, PI + half, PI + TAU - half, st);
+                }
+                Icon::Subtract => {
+                    // The left disc with the right one's bite taken out.
+                    arc(a.x, a.y, r, half, TAU - half, st);
+                    arc(b.x, b.y, r, PI - half, PI + half, st);
+                    arc(b.x, b.y, r, PI + half, PI + TAU - half, thin);
+                }
+                _ => {
+                    p.add(Shape::convex_polygon(lens, soft, Stroke::NONE));
+                    arc(a.x, a.y, r, -half, half, st);
+                    arc(b.x, b.y, r, PI - half, PI + half, st);
+                    p.circle_stroke(at(a.x, a.y), r * s, thin);
+                    p.circle_stroke(at(b.x, b.y), r * s, thin);
+                }
+            }
         }
         Icon::ViewTop => cube(Some(0)),
         Icon::ViewFront => cube(Some(1)),

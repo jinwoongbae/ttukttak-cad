@@ -95,6 +95,11 @@ fn shape(g: &Geom) -> Shape {
             let l = crate::hatch::layout(h);
             (l.strokes, l.tris, h.loops.clone())
         }
+        Geom::Tolerance(t) => {
+            let l = crate::tolerance::layout(t);
+            let r = vec![l.corners.to_vec()];
+            (l.strokes, l.tris, r)
+        }
         g @ (Geom::Image(_) | Geom::Wipeout(_)) => {
             let s = geom::strips(g);
             let r = s.clone();
@@ -167,7 +172,7 @@ impl GeomCache {
                     }
                     (strips, fills, regions, prims)
                 }
-                g @ (Geom::Text(_) | Geom::AttDef(_) | Geom::Dim(_) | Geom::Hatch(_)) => {
+                g @ (Geom::Text(_) | Geom::AttDef(_) | Geom::Dim(_) | Geom::Hatch(_) | Geom::Tolerance(_)) => {
                     let (s, f, r) = shape(g);
                     (s, f, r, Vec::new())
                 }
@@ -333,6 +338,22 @@ pub fn entity_distance(doc: &Document, cache: &GeomCache, proj: &Projector, i: u
             prev = q.map(|q| (q, p));
         }
     }
+    // Solids: anywhere on their faces.
+    if let Geom::Solid(sol) = &doc.entities[i].geom
+        && best.is_none_or(|b| b.0 > 0.0)
+    {
+        let m = &sol.mesh;
+        for t in &m.tris {
+            let w = t.map(|k| m.pos[k as usize]);
+            let (Some(a), Some(b), Some(c)) = (proj.to_screen(w[0]), proj.to_screen(w[1]), proj.to_screen(w[2])) else { continue };
+            let (d1, d2, d3) = ((b - a).perp_dot(s - a), (c - b).perp_dot(s - b), (a - c).perp_dot(s - c));
+            if (d1 >= 0.0 && d2 >= 0.0 && d3 >= 0.0) || (d1 <= 0.0 && d2 <= 0.0 && d3 <= 0.0) {
+                let area = (b - a).perp_dot(c - a);
+                let p = if area.abs() > 1e-12 { (w[0] * d2 + w[1] * d3 + w[2] * d1) / area } else { w[0] };
+                return Some((0.0, p));
+            }
+        }
+    }
     best
 }
 
@@ -365,7 +386,8 @@ pub fn in_rect(doc: &Document, cache: &GeomCache, proj: &Projector, a: DVec2, b:
         }
         let pts: Vec<Option<DVec2>> = match &doc.entities[i].geom {
             Geom::Point(p) => vec![proj.to_screen(*p)],
-            Geom::Text(_) | Geom::Hatch(_) => cache.regions[i].iter().flatten().map(|p| proj.to_screen(*p)).collect(),
+            Geom::Text(_) | Geom::Hatch(_) | Geom::Tolerance(_) => cache.regions[i].iter().flatten().map(|p| proj.to_screen(*p)).collect(),
+            Geom::Solid(sol) => sol.mesh.pos.iter().map(|p| proj.to_screen(*p)).collect(),
             _ => cache.strips[i].iter().flatten().map(|p| proj.to_screen(*p)).collect(),
         };
         if pts.is_empty() {
@@ -485,6 +507,7 @@ pub fn snap(doc: &Document, cache: &GeomCache, proj: &Projector, s: DVec2, apert
         match &doc.entities[i].geom {
             Geom::Point(p) => add(SnapKind::Node, *p),
             Geom::Text(t) => add(SnapKind::Insertion, t.pos),
+            Geom::Tolerance(t) => add(SnapKind::Insertion, t.pos),
             Geom::Insert(ins) => {
                 add(SnapKind::Insertion, ins.pos);
                 for pr in &cache.prims[i] {

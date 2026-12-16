@@ -3,10 +3,12 @@
 //! DWG is a closed format. We read it through GNU LibreDWG's `dwg2dxf`
 //! (GPL-3.0-or-later, like this program), shipped next to the program in
 //! a `libredwg` folder: it turns the DWG into an R2000 DXF, which the DXF
-//! reader then opens.
+//! reader then opens. Dynamic blocks' visibility states come from its
+//! `dwgread` instead, which writes them where `dwg2dxf` leaves them out.
 
 use crate::doc::Document;
 use crate::dxf::LoadReport;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -22,13 +24,23 @@ pub fn is_dwg(path: &Path) -> bool {
 /// Where `dwg2dxf.exe` is: beside the program, or in the source tree's
 /// `third_party` folder when running from a build.
 pub fn converter() -> Option<PathBuf> {
+    find_tool(EXE)
+}
+
+/// LibreDWG's `dwgread`, which can write everything it reads as JSON:
+/// dynamic blocks' visibility states are only there.
+fn reader() -> Option<PathBuf> {
+    find_tool("dwgread.exe")
+}
+
+fn find_tool(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let mut places = vec![dir.join("libredwg").join(EXE), dir.join(EXE)];
+    let mut places = vec![dir.join("libredwg").join(name), dir.join(name)];
     // Running from a build (target/debug, target/debug/deps): the
     // repository root is a few folders up.
     for up in dir.ancestors().skip(1).take(3) {
-        places.push(up.join("third_party").join("libredwg").join(EXE));
+        places.push(up.join("third_party").join("libredwg").join(name));
     }
     places.into_iter().find(|p| p.is_file())
 }
@@ -46,18 +58,6 @@ fn load_file(path: &Path) -> Result<(Document, LoadReport), String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         return crate::dxf::load(&bytes);
     }
-    let dxf = convert(path)?;
-    let bytes = std::fs::read(&dxf).map_err(|e| e.to_string());
-    if let Some(dir) = dxf.parent() {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    let (doc, mut report) = crate::dxf::load(&bytes?)?;
-    report.encoding = "DWG";
-    Ok((doc, report))
-}
-
-/// DWG -> a temporary R2000 DXF; returns its path.
-fn convert(path: &Path) -> Result<PathBuf, String> {
     let tool = converter().ok_or("DWG 변환기(LibreDWG dwg2dxf)를 찾지 못했습니다. 프로그램 폴더의 libredwg 폴더를 확인하세요.")?;
     // Work on copies with plain names: the converter takes its arguments
     // in the system code page, which not every file name fits.
@@ -66,13 +66,49 @@ fn convert(path: &Path) -> Result<PathBuf, String> {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join("ttukttak-cad").join(format!("dwg-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let src = dir.join("in.dwg");
-    let out = dir.join("out.dxf");
-    let _ = std::fs::remove_file(&out);
-    std::fs::copy(path, &src).map_err(|e| format!("{}: {e}", path.display()))?;
+    let result = (|| {
+        let src = dir.join("in.dwg");
+        std::fs::copy(path, &src).map_err(|e| format!("{}: {e}", path.display()))?;
+        let out = dir.join("out.dxf");
+        let err = run(&tool, &["-y", "--as", "r2000", "-o", "out.dxf", "in.dwg"], &dir)?;
+        if !out.is_file() {
+            let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            return Err(format!("DWG를 읽지 못했습니다. {last}"));
+        }
+        let bytes = std::fs::read(&out).map_err(|e| e.to_string())?;
+        // Dynamic blocks: their visibility states, from the JSON dump.
+        // Solids: the converter leaves their ACIS data out; the dump has it.
+        let mut extra = crate::dxf::Extra::default();
+        let dynamic = contains(&bytes, b"BLOCKVISIBILITYPARAMETER");
+        let solids = contains(&bytes, b"\n3DSOLID") || contains(&bytes, b"\nREGION") || contains(&bytes, b"\nBODY");
+        if (dynamic || solids)
+            && let Some(r) = reader()
+            && run(&r, &["-O", "json", "-o", "dump.json", "in.dwg"], &dir).is_ok()
+            && let Ok(json) = std::fs::read(dir.join("dump.json"))
+        {
+            if dynamic {
+                extra.vis = visibility_from_json(&json);
+            }
+            if solids {
+                extra.acis = acis_from_json(&json);
+            }
+        }
+        crate::dxf::load_with(&bytes, extra)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (doc, mut report) = result?;
+    report.encoding = "DWG";
+    Ok((doc, report))
+}
 
-    let mut cmd = Command::new(&tool);
-    cmd.arg("-y").arg("--as").arg("r2000").arg("-o").arg(&out).arg(&src).current_dir(&dir);
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Runs a LibreDWG tool in `dir`; returns what it said on stderr.
+fn run(tool: &Path, args: &[&str], dir: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(tool);
+    cmd.args(args).current_dir(dir);
     cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
@@ -92,26 +128,102 @@ fn convert(path: &Path) -> Result<PathBuf, String> {
         })
     });
     let start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
-            break s;
+    loop {
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break;
         }
         if start.elapsed() > TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_dir_all(&dir);
             return Err("DWG 변환이 너무 오래 걸려 중단했습니다.".into());
         }
         std::thread::sleep(Duration::from_millis(20));
-    };
-    let err = reader.and_then(|r| r.join().ok()).unwrap_or_default();
-    let _ = std::fs::remove_file(&src);
-    if !out.is_file() {
-        let _ = std::fs::remove_dir_all(&dir);
-        let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-        return Err(format!("DWG를 읽지 못했습니다 (종료 코드 {}). {last}", status.code().unwrap_or(-1)));
     }
-    Ok(out)
+    Ok(reader.and_then(|r| r.join().ok()).unwrap_or_default())
+}
+
+/// Visibility parameters out of `dwgread -O json` output. The file is
+/// big, so only the objects wanted are cut out and parsed.
+fn visibility_from_json(json: &[u8]) -> Vec<crate::dxf::VisParam> {
+    let text = String::from_utf8_lossy(json);
+    let handle = |v: &serde_json::Value| v.as_array().and_then(|a| a.last()).and_then(|h| h.as_u64()).map(|h| format!("{h:X}"));
+    let handles = |v: Option<&serde_json::Value>| -> Vec<String> { v.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(handle).collect()).unwrap_or_default() };
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(k) = text[from..].find("\"object\": \"BLOCKVISIBILITYPARAMETER\"") {
+        let at = from + k;
+        from = at + 1;
+        let Some(open) = text[..at].rfind('{') else { continue };
+        let Some(close) = matching_brace(&text[open..]) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[open..open + close + 1]) else { continue };
+        let states = v.get("states").and_then(|s| s.as_array()).map(|a| a.iter().map(|s| (s.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(), handles(s.get("blocks")))).collect()).unwrap_or_default();
+        out.push(crate::dxf::VisParam {
+            name: v.get("blockvisi_name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
+            all: handles(v.get("blocks")),
+            states,
+        });
+    }
+    out
+}
+
+/// ACIS data of each solid in `dwgread -O json` output, by handle.
+fn acis_from_json(json: &[u8]) -> HashMap<String, crate::dxf::Acis> {
+    let text = String::from_utf8_lossy(json);
+    let mut out = HashMap::new();
+    for kind in ["3DSOLID", "REGION", "BODY"] {
+        let key = format!("\"entity\": \"{kind}\"");
+        let mut from = 0;
+        while let Some(k) = text[from..].find(&key) {
+            let at = from + k;
+            from = at + 1;
+            let Some(open) = text[..at].rfind('{') else { continue };
+            let Some(close) = matching_brace(&text[open..]) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[open..open + close + 1]) else { continue };
+            let Some(h) = v.get("handle").and_then(|h| h.as_array()).and_then(|a| a.last()).and_then(|h| h.as_u64()) else { continue };
+            let Some(lines) = v.get("acis_data").and_then(|a| a.as_array()) else { continue };
+            let lines: Vec<String> = lines.iter().filter_map(|l| l.as_str().map(str::to_string)).collect();
+            let data = if lines.first().is_some_and(|l| l.contains("BinaryFile")) {
+                // Binary: the header text, then the rest in hex.
+                let hex: String = lines[1..].concat();
+                let mut bytes = lines[0].as_bytes().to_vec();
+                bytes.extend((0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()));
+                crate::dxf::Acis::Sab(bytes)
+            } else {
+                // Text, possibly one string with line breaks.
+                crate::dxf::Acis::Sat(lines.iter().flat_map(|l| l.split('\n')).map(|l| l.trim_end_matches('\r').to_string()).filter(|l| !l.is_empty()).collect())
+            };
+            out.insert(format!("{h:X}"), data);
+        }
+    }
+    out
+}
+
+/// Length to the brace closing the one `s` starts with, minus one.
+fn matching_brace(s: &str) -> Option<usize> {
+    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+    for (i, c) in s.char_indices() {
+        if in_str {
+            match c {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -148,3 +260,4 @@ mod tests {
         assert!(load_path(&bad).is_err());
     }
 }
+

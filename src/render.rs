@@ -474,6 +474,16 @@ impl Viewport {
                     }
                 }
             }
+            // Solids carry smooth normals for their curved faces.
+            if let Geom::Solid(s) = &e.geom {
+                let m = &s.mesh;
+                for t in &m.tris {
+                    for &k in t {
+                        tris.push(TriVertex { pos: rel(m.pos[k as usize]), color: fc, normal: m.nrm[k as usize].as_vec3().to_array() });
+                    }
+                }
+                continue;
+            }
             for t in crate::geom::face_tris(&e.geom) {
                 let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero().as_vec3().to_array();
                 for p in t {

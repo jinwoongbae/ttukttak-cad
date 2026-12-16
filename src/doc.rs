@@ -312,6 +312,67 @@ pub struct Dim {
     pub bigfont: String,
 }
 
+/// What kind of ACIS object a solid was (DXF entity name).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SolidKind {
+    Solid,
+    Region,
+    Body,
+}
+
+impl SolidKind {
+    pub fn dxf(self) -> &'static str {
+        match self {
+            SolidKind::Solid => "3DSOLID",
+            SolidKind::Region => "REGION",
+            SolidKind::Body => "BODY",
+        }
+    }
+}
+
+/// A 3D solid, region or body, as triangles (see `crate::acis`).
+#[derive(Clone, Debug)]
+pub struct Solid {
+    pub kind: SolidKind,
+    pub mesh: Arc<crate::acis::Tess>,
+    /// The ACIS text it was read with (SAT lines), and how it has been
+    /// moved since: written back as it came where that can be done.
+    pub sat: Option<Arc<Vec<String>>>,
+    pub moved: DMat4,
+}
+
+impl Solid {
+    pub fn new(kind: SolidKind, mesh: crate::acis::Tess) -> Self {
+        Solid { kind, mesh: Arc::new(mesh), sat: None, moved: DMat4::IDENTITY }
+    }
+
+    /// Enclosed volume (closed solids).
+    pub fn volume(&self) -> f64 {
+        let p = &self.mesh.pos;
+        self.mesh.tris.iter().map(|t| p[t[0] as usize].dot(p[t[1] as usize].cross(p[t[2] as usize]))).sum::<f64>() / 6.0
+    }
+
+    /// Total face area.
+    pub fn area(&self) -> f64 {
+        let p = &self.mesh.pos;
+        self.mesh.tris.iter().map(|t| (p[t[1] as usize] - p[t[0] as usize]).cross(p[t[2] as usize] - p[t[0] as usize]).length()).sum::<f64>() / 2.0
+    }
+}
+
+/// A geometric tolerance frame (DXF TOLERANCE); see `crate::tolerance`.
+#[derive(Clone, Debug)]
+pub struct Tolerance {
+    /// AutoCAD's code: `%%v` between cells, `^J` between rows.
+    pub text: String,
+    /// Middle of the left edge of the first row.
+    pub pos: DVec3,
+    /// Direction of the rows.
+    pub dir: DVec3,
+    pub normal: DVec3,
+    /// Text height; rows are twice this.
+    pub height: f64,
+}
+
 #[derive(Clone, Debug)]
 pub enum Geom {
     Point(DVec3),
@@ -343,6 +404,8 @@ pub enum Geom {
     /// before it (DXF WIPEOUT). A closed polygon, without its first point
     /// repeated.
     Wipeout(Vec<DVec3>),
+    Tolerance(Box<Tolerance>),
+    Solid(Box<Solid>),
 }
 
 /// A linked raster image. The picture is not stored in the drawing, only
@@ -404,6 +467,27 @@ pub struct Block {
     pub base: DVec3,
     /// In block coordinates. Layer 0 and BYBLOCK take the insert's.
     pub ents: Vec<Entity>,
+    /// A dynamic block's visibility states: which entities each shows.
+    pub vis: Option<Arc<Visibility>>,
+    /// For a dynamic block's frozen copy (AutoCAD's "*U" blocks), the
+    /// dynamic block it was made from.
+    pub source: Option<Arc<Block>>,
+}
+
+impl Block {
+    pub fn new(name: impl Into<String>, base: DVec3, ents: Vec<Entity>) -> Self {
+        Block { name: name.into(), base, ents, vis: None, source: None }
+    }
+}
+
+/// Visibility states of a dynamic block (BLOCKVISIBILITYPARAMETER).
+#[derive(Debug)]
+pub struct Visibility {
+    /// What the parameter is called, e.g. "가시성1".
+    pub name: String,
+    pub states: Vec<String>,
+    /// Per state, per entity of the block: whether it shows.
+    pub shown: Vec<Vec<bool>>,
 }
 
 /// A labelled text carried by an insert (title block fields and the like).
@@ -455,11 +539,20 @@ pub struct Insert {
     pub rotation: f64,
     pub normal: DVec3,
     pub attribs: Vec<Attrib>,
+    /// Visibility state, when the block has them.
+    pub state: usize,
 }
 
 impl Insert {
     pub fn new(block: Arc<Block>, pos: DVec3) -> Self {
-        Insert { block, pos, scale: DVec3::ONE, rotation: 0.0, normal: DVec3::Z, attribs: Vec::new() }
+        Insert { block, pos, scale: DVec3::ONE, rotation: 0.0, normal: DVec3::Z, attribs: Vec::new(), state: 0 }
+    }
+
+    /// The block's entities this insert shows (all, unless the block has
+    /// visibility states).
+    pub fn shown(&self) -> impl Iterator<Item = &Entity> {
+        let shown = self.block.vis.as_ref().and_then(|v| v.shown.get(self.state.min(v.shown.len().saturating_sub(1))));
+        self.block.ents.iter().enumerate().filter(move |(k, _)| shown.is_none_or(|s| s.get(*k).copied().unwrap_or(true))).map(|(_, e)| e)
     }
 
     /// Block coordinates -> world.
@@ -484,6 +577,12 @@ impl Geom {
             Geom::Mesh(_) => "메쉬",
             Geom::Text(t) if t.mtext => "여러 줄 문자",
             Geom::Text(_) => "문자",
+            Geom::Tolerance(_) => "기하 공차",
+            Geom::Solid(s) => match s.kind {
+                SolidKind::Solid => "3D 솔리드",
+                SolidKind::Region => "영역",
+                SolidKind::Body => "바디",
+            },
             Geom::Ellipse(e) if e.is_closed() => "타원",
             Geom::Ellipse(_) => "타원형 호",
             Geom::Spline(_) => "스플라인",
@@ -683,9 +782,11 @@ pub fn geom_bounds(g: &Geom) -> Option<(DVec3, DVec3)> {
         Geom::AttDef(a) => crate::text::layout(&a.tag_text()).corners.to_vec(),
         Geom::Hatch(h) => h.loops.iter().flatten().copied().collect(),
         Geom::Dim(d) => crate::dim::layout(d).strokes.into_iter().flatten().collect(),
+        Geom::Tolerance(t) => crate::tolerance::layout(t).corners.to_vec(),
+        Geom::Solid(s) => s.mesh.pos.iter().chain(s.mesh.edges.iter().flatten()).copied().collect(),
         _ => Vec::new(),
     };
-    if !extra.is_empty() || matches!(g, Geom::Text(_) | Geom::AttDef(_) | Geom::Hatch(_) | Geom::Dim(_)) {
+    if !extra.is_empty() || matches!(g, Geom::Text(_) | Geom::AttDef(_) | Geom::Hatch(_) | Geom::Dim(_) | Geom::Tolerance(_)) {
         for p in extra {
             lo = lo.min(p);
             hi = hi.max(p);

@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force (Join-Path $out 'samples') | Out-Null
 
 Copy-Item target\release\ttukttak-cad.exe $out
 Copy-Item LICENSE, README.md $out
-foreach ($f in 'dwg2dxf.exe', 'libredwg-0.dll', 'libiconv-2.dll', 'README.md') {
+foreach ($f in 'dwg2dxf.exe', 'dwgread.exe', 'libredwg-0.dll', 'libiconv-2.dll', 'README.md') {
     Copy-Item (Join-Path 'third_party\libredwg' $f) (Join-Path $out 'libredwg')
 }
 Copy-Item samples\sample.dxf, samples\sample.dwg (Join-Path $out 'samples')

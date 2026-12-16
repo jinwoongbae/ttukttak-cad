@@ -257,6 +257,8 @@ impl Session {
             self.error(format!("'{name}' 블록이 없습니다."));
             return false;
         };
+        // A dynamic block's frozen copy: edit the dynamic block itself.
+        let block = block.source.clone().unwrap_or(block);
         if block.name.starts_with('*') {
             self.error("이름 없는 블록(치수·지시선·표 등의 그림)은 편집할 수 없습니다.");
             return false;
@@ -281,6 +283,9 @@ impl Session {
             be.opened_at = self.version;
         }
         self.info(format!("블록 편집기: '{}' — 기준점은 원점의 빨간 표시입니다. 다 고치면 BC(블록 닫기).", block.name));
+        if block.vis.is_some() {
+            self.info("동적 블록입니다: 편집기에는 모든 가시성 상태의 객체가 함께 보이고, 고쳐서 저장하면 상태 구분이 없어집니다.");
+        }
         true
     }
 
@@ -307,7 +312,7 @@ impl Session {
             return true;
         }
         let old = be.block.clone();
-        let new = Arc::new(crate::doc::Block { name: old.name.clone(), base: be.base, ents: self.doc.entities.clone() });
+        let new = Arc::new(crate::doc::Block::new(old.name.clone(), be.base, self.doc.entities.clone()));
         if crate::block::uses(&new, &old) {
             self.block_edit = Some(be);
             self.error("블록 안에 그 블록 자신을 넣을 수는 없습니다. 해당 삽입을 지운 뒤 닫으세요.");
@@ -458,6 +463,14 @@ impl Session {
                 self.cmd = None;
                 self.end_block_edit(save);
             }
+            Step::SelectMore => {
+                self.clear_selection();
+                self.selecting = true;
+            }
+            Step::Fail(m) => {
+                self.cmd = None;
+                self.error(m);
+            }
             Step::SetBase(p) => {
                 self.cmd = None;
                 match &mut self.block_edit {
@@ -549,7 +562,8 @@ impl Session {
 
     pub fn prompt(&self) -> String {
         if self.selecting {
-            return format!("객체 선택 ({}개 선택됨) <Enter: 확인>:", self.sel.len());
+            let what = self.cmd.as_ref().and_then(|c| c.select_prompt()).map(|p| format!("{}: {p}", self.cmd.as_ref().unwrap().name())).unwrap_or_else(|| "객체 선택".into());
+            return format!("{what} ({}개 선택됨) <Enter: 확인>:", self.sel.len());
         }
         match &self.cmd {
             Some(c) => format!("{}: {}", c.name(), c.prompt()),
@@ -773,6 +787,28 @@ mod tests {
         // Outside the block editor BASE only explains itself.
         run(&mut s, &["BASE", "0,0"]);
         assert!(s.log.last().is_some_and(|(k, _)| *k == LogKind::Error));
+    }
+
+    #[test]
+    fn places_tolerance_frames() {
+        let mut s = Session::default();
+        run(&mut s, &["TOL", "없는기호"]);
+        assert!(s.wants_text(), "asks again");
+        run(&mut s, &["POS", "Ø0.1(M)", "A B C", "50,50"]);
+        assert!(s.cmd.is_none());
+        let Geom::Tolerance(t) = &s.doc.entities[0].geom else { panic!() };
+        assert_eq!(t.text, "{\\Fgdt;j}%%v{\\Fgdt;n}0.1{\\Fgdt;m}%%v%%vA%%vB%%vC");
+        assert_eq!(t.pos, DVec3::new(50.0, 50.0, 0.0));
+        // Picked by its frame, moved like the rest.
+        assert!(!s.cache.regions[0].is_empty());
+        s.select([0], false);
+        run(&mut s, &["M", "0,0", "10,0"]);
+        let Geom::Tolerance(t) = &s.doc.entities[0].geom else { panic!() };
+        assert_eq!(t.pos, DVec3::new(60.0, 50.0, 0.0));
+        let m = geom::mirror_across(DVec3::ZERO, DVec3::X);
+        let Geom::Tolerance(r) = geom::transform(&s.doc.entities[0].geom, &m) else { panic!() };
+        assert!(r.pos.distance(DVec3::new(-60.0, 50.0, 0.0)) < 1e-9);
+        assert!(r.normal.distance(DVec3::Z) < 1e-9 && r.dir.distance(DVec3::X) < 1e-9, "still reads left to right: {} {}", r.normal, r.dir);
     }
 
     #[test]

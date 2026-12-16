@@ -38,7 +38,7 @@ fn collect(ins: &Insert, outer: &DMat4, depth: u32, out: &mut Vec<Leaf>) {
     }
     let m = *outer * ins.matrix();
     let enlarge = (m.x_axis.truncate().length() + m.y_axis.truncate().length()) * 0.5;
-    for e in &ins.block.ents {
+    for e in ins.shown() {
         // Layer 0 (index 0) and BYBLOCK pass the insert's through.
         let layer = (e.layer != 0).then_some(e.layer);
         let inherits = |c: EntColor| c == EntColor::ByBlock || (c == EntColor::ByLayer && layer.is_none());
@@ -184,7 +184,7 @@ pub fn replace(doc: &mut Document, old: &Arc<Block>, new: Arc<Block>, sync: bool
                 e
             })
             .collect();
-        let out = if changed { Arc::new(Block { name: b.name.clone(), base: b.base, ents }) } else { b.clone() };
+        let out = if changed { Arc::new(Block { name: b.name.clone(), base: b.base, ents, vis: b.vis.clone(), source: b.source.clone() }) } else { b.clone() };
         done.insert(Arc::as_ptr(b), out.clone());
         out
     }
@@ -237,6 +237,79 @@ pub fn transform(ins: &Insert, m: &DMat4) -> Insert {
     out
 }
 
+/// Which visibility state of `src` the frozen copy `copy` shows, judged
+/// by the kinds of its entities in order.
+pub fn guess_state(src: &Block, copy: &Block) -> Option<usize> {
+    let v = src.vis.as_ref()?;
+    let kinds: Vec<&str> = copy.ents.iter().map(|e| e.geom.kind_name()).collect();
+    (0..v.states.len()).find(|&s| {
+        let shown: Vec<&str> = src.ents.iter().enumerate().filter(|(k, _)| v.shown[s].get(*k).copied().unwrap_or(true)).map(|(_, e)| e.geom.kind_name()).collect();
+        shown == kinds
+    })
+}
+
+/// Points an insert at another block (a dynamic block and its frozen
+/// copies), keeping what both have in common where it was.
+pub fn switch_block(ins: &mut Insert, to: Arc<Block>) {
+    let shift = ins.matrix().transform_vector3(to.base - ins.block.base);
+    ins.pos += shift;
+    ins.block = to;
+}
+
+/// The document with each insert of a block with visibility states
+/// pointed at a copy holding only its state's entities: other programs
+/// read that without knowing the states. `None` when there are none.
+pub fn bake_states(doc: &Document) -> Option<Document> {
+    fn any(b: &Block, depth: u32) -> bool {
+        b.vis.is_some() || (depth < MAX_DEPTH && b.ents.iter().any(|e| matches!(&e.geom, Geom::Insert(i) if any(&i.block, depth + 1))))
+    }
+    if !doc.entities.iter().any(|e| matches!(&e.geom, Geom::Insert(i) if any(&i.block, 0))) && !doc.blocks.iter().any(|b| any(b, 0)) {
+        return None;
+    }
+    type Done = HashMap<(*const Block, Option<usize>), Arc<Block>>;
+    fn block(b: &Arc<Block>, state: Option<usize>, done: &mut Done, depth: u32) -> Arc<Block> {
+        if let Some(x) = done.get(&(Arc::as_ptr(b), state)) {
+            return x.clone();
+        }
+        let shown = |k: usize| state.is_none_or(|s| b.vis.as_ref().is_none_or(|v| v.shown[s].get(k).copied().unwrap_or(true)));
+        let ents: Vec<_> = b
+            .ents
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| shown(*k))
+            .map(|(_, e)| {
+                let mut e = e.clone();
+                if let Geom::Insert(i) = &mut e.geom
+                    && depth < MAX_DEPTH
+                {
+                    insert(i, done, depth + 1);
+                }
+                e
+            })
+            .collect();
+        let out = match state {
+            Some(_) => Arc::new(Block::new("*U", b.base, ents)),
+            None => Arc::new(Block { name: b.name.clone(), base: b.base, ents, vis: b.vis.clone(), source: None }),
+        };
+        done.insert((Arc::as_ptr(b), state), out.clone());
+        out
+    }
+    fn insert(i: &mut Insert, done: &mut Done, depth: u32) {
+        let state = i.block.vis.as_ref().map(|v| i.state.min(v.states.len().saturating_sub(1)));
+        i.block = block(&i.block, state, done, depth);
+        i.state = 0;
+    }
+    let mut done = Done::new();
+    let mut out = doc.clone();
+    for e in &mut out.entities {
+        if let Geom::Insert(i) = &mut e.geom {
+            insert(i, &mut done, 0);
+        }
+    }
+    out.blocks = doc.blocks.iter().map(|b| block(b, None, &mut done, 0)).collect();
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,14 +317,14 @@ mod tests {
     use std::sync::Arc;
 
     fn block() -> Arc<Block> {
-        Arc::new(Block {
-            name: "문".into(),
-            base: DVec3::new(1.0, 0.0, 0.0),
-            ents: vec![
+        Arc::new(Block::new(
+            "문",
+            DVec3::new(1.0, 0.0, 0.0),
+            vec![
                 Entity::new(0, EntColor::ByBlock, Geom::Line(DVec3::new(1.0, 0.0, 0.0), DVec3::new(3.0, 0.0, 0.0))),
                 Entity::new(2, EntColor::Color(Color::Aci(1)), Geom::Point(DVec3::new(1.0, 1.0, 0.0))),
             ],
-        })
+        ))
     }
 
     fn ends(g: &Geom) -> (DVec3, DVec3) {
@@ -284,11 +357,7 @@ mod tests {
     #[test]
     fn nested_inserts_pass_layer_and_colour_down() {
         let inner = block();
-        let outer = Arc::new(Block {
-            name: "묶음".into(),
-            base: DVec3::ZERO,
-            ents: vec![Entity::new(3, EntColor::Color(Color::Aci(5)), Geom::Insert(Box::new(Insert::new(inner, DVec3::new(0.0, 5.0, 0.0)))))],
-        });
+        let outer = Arc::new(Block::new("묶음", DVec3::ZERO, vec![Entity::new(3, EntColor::Color(Color::Aci(5)), Geom::Insert(Box::new(Insert::new(inner, DVec3::new(0.0, 5.0, 0.0)))))]));
         let l = leaves(&Insert::new(outer, DVec3::ZERO));
         // The BYBLOCK line takes the inner insert's layer and colour.
         assert_eq!((l[0].layer, l[0].color), (Some(3), EntColor::Color(Color::Aci(5))));

@@ -142,7 +142,16 @@ pub fn write_r12(doc: &Document) -> Vec<u8> {
     o.g(0, "SECTION");
     o.g(2, "ENTITIES");
     // R12 copies here are for old programs: inserts go in opened up.
-    let flat = flatten_inserts(&doc.entities);
+    // Solids go in as their faces: R12 has no solids.
+    let flat: Vec<crate::doc::Entity> = flatten_inserts(&doc.entities)
+        .into_iter()
+        .map(|mut e| {
+            if let Geom::Solid(s) = &e.geom {
+                e.geom = Geom::Mesh(crate::solid::as_mesh_faces(s));
+            }
+            e
+        })
+        .collect();
     for e in &flat {
         let layer = doc.layers.get(e.layer).map(|l| l.name.as_str()).unwrap_or("0");
         let lt = entity_linetype(doc, &e.linetype);
@@ -159,7 +168,7 @@ pub fn write_r12(doc: &Document) -> Vec<u8> {
             }
         };
         match &e.geom {
-            Geom::Insert(_) => {}
+            Geom::Insert(_) | Geom::Solid(_) => {}
             Geom::Point(p) => {
                 head(&mut o, "POINT");
                 o.p(10, *p);
@@ -310,6 +319,33 @@ pub fn write_r12(doc: &Document) -> Vec<u8> {
                 let l = crate::hatch::layout(h);
                 block_begin(&mut blocks, &name);
                 block_geometry(&mut blocks, &l);
+                blocks.g(0, "ENDBLK");
+                blocks.g(8, "0");
+                head(&mut o, "INSERT");
+                o.g(2, &name);
+                o.p(10, DVec3::ZERO);
+            }
+            Geom::Tolerance(t) => {
+                // R12 has no tolerance frames: lines and TEXT in a block.
+                anon += 1;
+                let name = format!("*X{anon}");
+                let l = crate::tolerance::layout(t);
+                let frame = crate::text::Layout { strokes: l.strokes[..l.frame].to_vec(), tris: Vec::new(), corners: l.corners };
+                block_begin(&mut blocks, &name);
+                block_geometry(&mut blocks, &frame);
+                for x in &l.texts {
+                    blocks.g(0, "TEXT");
+                    blocks.g(8, "0");
+                    blocks.g(62, 0);
+                    blocks.p(10, to_ocs(x.pos, x.normal));
+                    blocks.f(40, x.height);
+                    blocks.g(1, crate::text::encode_text_codes(&x.text));
+                    if x.rotation != 0.0 {
+                        blocks.f(50, x.rotation.to_degrees().rem_euclid(360.0));
+                    }
+                    blocks.g(7, &x.style);
+                    blocks.normal(x.normal);
+                }
                 blocks.g(0, "ENDBLK");
                 blocks.g(8, "0");
                 head(&mut o, "INSERT");

@@ -262,6 +262,8 @@ pub fn strips(g: &Geom) -> Vec<Vec<DVec3>> {
         Geom::Point(_) => Vec::new(),
         Geom::Image(img) => vec![closed_ring(img.outline())],
         Geom::Wipeout(pts) => vec![closed_ring(pts.clone())],
+        Geom::Tolerance(t) => crate::tolerance::layout(t).strokes,
+        Geom::Solid(s) => s.mesh.edges.clone(),
         Geom::Line(a, b) => vec![vec![*a, *b]],
         Geom::XLine { base, dir, ray } => {
             let (a, b) = xline_ends(*base, *dir, *ray);
@@ -308,6 +310,7 @@ pub fn face_tris(g: &Geom) -> Vec<[DVec3; 3]> {
                 t
             })
             .collect(),
+        Geom::Solid(s) => s.mesh.tris.iter().map(|t| t.map(|i| s.mesh.pos[i as usize])).collect(),
         Geom::Insert(ins) => crate::block::leaves(ins).iter().flat_map(|l| face_tris(&l.geom)).collect(),
         _ => Vec::new(),
     }
@@ -374,7 +377,8 @@ pub fn prims(g: &Geom) -> Vec<Prim> {
                 .collect()
         }
         Geom::Mesh(_) => strips(g).into_iter().map(|s| Prim::Seg(s[0], s[1])).collect(),
-        Geom::Text(_) | Geom::AttDef(_) | Geom::Hatch(_) | Geom::Dim(_) => Vec::new(),
+        Geom::Text(_) | Geom::AttDef(_) | Geom::Hatch(_) | Geom::Dim(_) | Geom::Tolerance(_) => Vec::new(),
+        Geom::Solid(s) => s.mesh.edges.iter().flat_map(|e| e.windows(2).map(|w| Prim::Seg(w[0], w[1])).collect::<Vec<_>>()).collect(),
         Geom::Insert(ins) => crate::block::leaves(ins).iter().flat_map(|l| prims(&l.geom)).collect(),
         Geom::Ellipse(_) | Geom::Spline(_) => strips(g).iter().flat_map(|s| s.windows(2).map(|w| Prim::Seg(w[0], w[1])).collect::<Vec<_>>()).collect(),
     }
@@ -549,6 +553,20 @@ pub fn transform(g: &Geom, m: &DMat4) -> Geom {
         Geom::Point(p) => Geom::Point(tp(*p)),
         Geom::Image(img) => Geom::Image(Box::new(crate::doc::Image { pos: tp(img.pos), u: lin * img.u, v: lin * img.v, ..(**img).clone() })),
         Geom::Wipeout(pts) => Geom::Wipeout(pts.iter().map(|p| tp(*p)).collect()),
+        Geom::Solid(s) => Geom::Solid(Box::new(crate::solid::transform(s, m))),
+        Geom::Tolerance(t) => {
+            // Mirrored frames stay readable, as AutoCAD keeps them.
+            let n = t.normal.normalize_or(DVec3::Z);
+            let xdir = t.dir.normalize_or(DVec3::X);
+            let mut x = lin * xdir;
+            let mut y = lin * n.cross(xdir);
+            if lin.determinant() < 0.0 {
+                // Undo whichever way the reflection turned it.
+                if x.dot(xdir) >= 0.0 { y = -y } else { x = -x }
+            }
+            let nn = x.cross(y).normalize_or(n);
+            Geom::Tolerance(Box::new(crate::doc::Tolerance { pos: tp(t.pos), dir: x.normalize_or(DVec3::X), normal: nn, height: t.height * y.length(), ..(**t).clone() }))
+        }
         Geom::XLine { base, dir, ray } => Geom::XLine { base: tp(*base), dir: (lin * *dir).normalize_or(*dir), ray: *ray },
         Geom::Line(a, b) => Geom::Line(tp(*a), tp(*b)),
         Geom::Mesh(faces) => Geom::Mesh(faces.iter().map(|f| MeshFace { pts: f.pts.map(tp), hidden: f.hidden }).collect()),
@@ -729,6 +747,8 @@ pub fn grips(g: &Geom) -> Vec<DVec3> {
         }
         Geom::Mesh(_) => Vec::new(),
         Geom::Text(t) => vec![t.pos],
+        Geom::Tolerance(t) => vec![t.pos],
+        Geom::Solid(_) => Vec::new(),
         Geom::AttDef(a) => vec![a.text.pos],
         Geom::Ellipse(e) => vec![e.center, e.center + e.major, e.center + e.minor()],
         Geom::Spline(sp) => if sp.ctrl.is_empty() { sp.fit.clone() } else { sp.ctrl.clone() },
@@ -806,6 +826,8 @@ pub fn apply_grip(g: &Geom, i: usize, p: DVec3) -> Geom {
             }
         }
         Geom::Text(t) => t.pos = p,
+        Geom::Tolerance(t) => t.pos = p,
+        Geom::Solid(_) => {}
         Geom::AttDef(a) => a.text.pos = p,
         Geom::Ellipse(e) => match i {
             0 => e.center = p,

@@ -3,6 +3,7 @@
 
 use crate::doc::{DimKind, Document, EntColor, Entity, Geom, PolyVertex};
 use crate::geom;
+use crate::solid;
 use glam::{DMat4, DVec3};
 
 pub enum Input {
@@ -38,6 +39,10 @@ pub enum Step {
     CloseBlock(bool),
     /// The block being edited gets this base point.
     SetBase(DVec3),
+    /// Select objects again (a second set), then `selected` once more.
+    SelectMore,
+    /// Stop, telling the user why.
+    Fail(String),
 }
 
 pub struct Ctx<'a> {
@@ -64,6 +69,10 @@ pub trait Command {
     /// Called once the selection is confirmed.
     fn selected(&mut self, _sel: Vec<usize>, _ctx: &Ctx) -> Step {
         Step::Continue
+    }
+    /// What to say while objects are being selected, if not the usual.
+    fn select_prompt(&self) -> Option<String> {
+        None
     }
     /// Bare numbers typed now are values (radius, angle…), not distances.
     fn wants_number(&self) -> bool {
@@ -113,6 +122,9 @@ pub fn by_name(name: &str) -> Option<Box<dyn Command>> {
         "E" | "ERASE" | "지우기" | "삭제" => Box::new(EraseCmd),
         "BOX" | "상자" => Box::new(BoxCmd::default()),
         "EXT" | "EXTRUDE" | "돌출" => Box::new(ExtrudeCmd::default()),
+        "UNI" | "UNION" | "합집합" | "합치기" => Box::new(BoolCmd::new(solid::Op::Union)),
+        "SU" | "SUBTRACT" | "차집합" | "빼기" => Box::new(BoolCmd::new(solid::Op::Subtract)),
+        "IN" | "INTERSECT" | "교집합" => Box::new(BoolCmd::new(solid::Op::Intersect)),
         "EL" | "ELLIPSE" | "타원" => Box::new(EllipseCmd::default()),
         "H" | "BH" | "HATCH" | "BHATCH" | "해치" => Box::new(HatchCmd::default()),
         "DLI" | "DIMLINEAR" | "치수" | "선형치수" => Box::new(DimCmd::new(DimKind::Linear)),
@@ -123,6 +135,7 @@ pub fn by_name(name: &str) -> Option<Box<dyn Command>> {
         "B" | "BLOCK" | "블록" => Box::new(BlockCmd::default()),
         "ATT" | "ATTDEF" | "속성정의" | "속성" => Box::new(AttDefCmd::default()),
         "WIPEOUT" | "WO" | "가림" | "가림영역" => Box::new(WipeoutCmd::default()),
+        "TOL" | "TOLERANCE" | "공차" | "기하공차" => Box::new(ToleranceCmd::default()),
         "BASE" | "기준점" => Box::new(BaseCmd),
         "IMAGE" | "IMAGEATTACH" | "IAT" | "IM" | "이미지" => Box::new(ImageCmd::default()),
         "I" | "INSERT" | "삽입" => Box::new(InsertCmd::default()),
@@ -781,6 +794,90 @@ impl Command for ExtrudeCmd {
         let Some(a) = self.anchor else { return Vec::new() };
         let h = c.distance(a).max(1e-9);
         self.sel.iter().filter_map(|i| geom::extrude(&ctx.doc.entities[*i].geom, h)).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// Union, subtract, intersect of solids (and closed meshes: boxes,
+/// extrusions).
+pub struct BoolCmd {
+    op: solid::Op,
+    /// Subtract: what to keep, chosen first.
+    keep: Option<Vec<usize>>,
+}
+
+impl BoolCmd {
+    pub fn new(op: solid::Op) -> Self {
+        BoolCmd { op, keep: None }
+    }
+}
+
+impl Command for BoolCmd {
+    fn name(&self) -> &'static str {
+        match self.op {
+            solid::Op::Union => "합집합",
+            solid::Op::Subtract => "차집합",
+            solid::Op::Intersect => "교집합",
+        }
+    }
+    fn prompt(&self) -> String {
+        "".into()
+    }
+    fn needs_selection(&self) -> bool {
+        true
+    }
+    fn select_prompt(&self) -> Option<String> {
+        match (self.op, &self.keep) {
+            (solid::Op::Subtract, None) => Some("남길 솔리드 선택".into()),
+            (solid::Op::Subtract, Some(_)) => Some("빼낼 솔리드 선택".into()),
+            (solid::Op::Union, _) => Some("합칠 솔리드 선택".into()),
+            (solid::Op::Intersect, _) => Some("겹칠 솔리드 선택".into()),
+        }
+    }
+    fn selected(&mut self, sel: Vec<usize>, ctx: &Ctx) -> Step {
+        let mut sel: Vec<usize> = sel.into_iter().filter(|i| !matches!(ctx.doc.entities[*i].geom, Geom::Insert(_))).collect();
+        sel.sort();
+        sel.dedup();
+        if self.op == solid::Op::Subtract && self.keep.is_none() {
+            if sel.is_empty() {
+                return Step::Fail("선택한 솔리드가 없습니다.".into());
+            }
+            self.keep = Some(sel);
+            return Step::SelectMore;
+        }
+        let keep = self.keep.take().unwrap_or_default();
+        let sel: Vec<usize> = sel.into_iter().filter(|i| !keep.contains(i)).collect();
+        let all: Vec<usize> = keep.iter().chain(&sel).copied().collect();
+        let mut meshes = Vec::new();
+        for &i in &all {
+            match solid::closed_mesh(&ctx.doc.entities[i].geom) {
+                Some(m) => meshes.push(m),
+                None => {
+                    return Step::Fail(format!("{}은(는) 닫힌 솔리드가 아니라서 쓸 수 없습니다. 상자·돌출·3D 솔리드를 선택하세요.", ctx.doc.entities[i].geom.kind_name()));
+                }
+            }
+        }
+        let need = if self.op == solid::Op::Subtract { !sel.is_empty() && !keep.is_empty() } else { all.len() >= 2 };
+        if !need {
+            return Step::Fail("솔리드를 두 개 이상 선택해야 합니다.".into());
+        }
+        let first = if keep.is_empty() { 0 } else { keep.len() };
+        match solid::combine(&meshes, first, self.op) {
+            Ok(result) => {
+                let mut ops = Vec::new();
+                if let Some(s) = result {
+                    let base = &ctx.doc.entities[all[0]];
+                    ops.push(Op::Add(Entity { geom: Geom::Solid(Box::new(s)), ..base.clone() }));
+                }
+                ops.push(Op::Delete(all));
+                Step::Commit(ops, false)
+            }
+            Err(e) => Step::Fail(format!("계산하지 못했습니다: {e}")),
+        }
+    }
+    fn input(&mut self, _inp: Input, _ctx: &Ctx) -> Step {
+        Step::Done
     }
 }
 
@@ -1640,7 +1737,7 @@ impl Command for BlockCmd {
                 // Entities stay where they are: the insert at the base point
                 // puts them back in place.
                 let ents: Vec<Entity> = self.sel.iter().filter_map(|&i| ctx.doc.entities.get(i).cloned()).collect();
-                let block = std::sync::Arc::new(crate::doc::Block { name: name.clone(), base, ents });
+                let block = std::sync::Arc::new(crate::doc::Block::new(name.clone(), base, ents));
                 let mut ins = crate::doc::Insert::new(block.clone(), base);
                 crate::block::sync_attribs(&mut ins);
                 *LAST_BLOCK.lock().unwrap() = name.clone();
@@ -2022,6 +2119,89 @@ impl Command for AttDefCmd {
     }
 }
 
+/// Places a geometric tolerance frame: symbol, tolerance, datums, point.
+#[derive(Default)]
+pub struct ToleranceCmd {
+    sym: Option<Option<char>>,
+    tol: Option<String>,
+    datums: Option<Vec<String>>,
+}
+
+impl ToleranceCmd {
+    fn make(&self, p: DVec3, ctx: &Ctx) -> Option<Geom> {
+        let (Some(sym), Some(tol), Some(datums)) = (&self.sym, &self.tol, &self.datums) else { return None };
+        let text = crate::tolerance::set_first_row("", *sym, tol, datums);
+        let n = ctx.normal;
+        Some(Geom::Tolerance(Box::new(crate::doc::Tolerance { text, pos: p, dir: crate::doc::ocs_axes(n).0, normal: n, height: default_text_height(ctx.doc) })))
+    }
+}
+
+impl Command for ToleranceCmd {
+    fn name(&self) -> &'static str {
+        "기하 공차"
+    }
+    fn prompt(&self) -> String {
+        if self.sym.is_none() {
+            "기호 (POS 위치도, PER 직각도, PAR 평행도, FLA 평면도, CIR 진원도, CYL 원통도, STR 진직도, CON 동심도, SYM 대칭도, ANG 경사도, PRL·PRS 윤곽도, RUN·TRU 흔들림, Enter = 없음)".into()
+        } else if self.tol.is_none() {
+            "공차 값 (예: 0.05, Ø0.1(M))".into()
+        } else if self.datums.is_none() {
+            "데이텀 (예: A B C, Enter = 없음)".into()
+        } else {
+            "삽입점 지정".into()
+        }
+    }
+    fn wants_text(&self) -> bool {
+        self.datums.is_none()
+    }
+    fn input(&mut self, inp: Input, ctx: &Ctx) -> Step {
+        let typed = match &inp {
+            Input::Raw(t) | Input::Text(t) => Some(t.trim().to_string()),
+            Input::Enter => Some(String::new()),
+            _ => None,
+        };
+        if self.sym.is_none() {
+            let Some(t) = typed else { return Step::Continue };
+            if t.is_empty() {
+                self.sym = Some(None);
+            } else if let Some(c) = crate::tolerance::symbol_by_name(&t) {
+                self.sym = Some(Some(c));
+            } else {
+                return Step::Message(format!("모르는 기호입니다: {t}"));
+            }
+            return Step::Continue;
+        }
+        if self.tol.is_none() {
+            let Some(t) = typed else { return Step::Continue };
+            if t.is_empty() {
+                return Step::Message("공차 값을 입력하세요.".into());
+            }
+            self.tol = Some(t);
+            return Step::Continue;
+        }
+        if self.datums.is_none() {
+            let Some(t) = typed else { return Step::Continue };
+            let ds: Vec<String> = t.split_whitespace().map(str::to_string).collect();
+            if ds.len() > 3 {
+                return Step::Message("데이텀은 3개까지입니다.".into());
+            }
+            self.datums = Some(ds);
+            return Step::Continue;
+        }
+        match inp {
+            Input::Point(p) => match self.make(p, ctx) {
+                Some(g) => Step::Commit(vec![Op::Add(ctx.new_entity(g))], false),
+                None => Step::Continue,
+            },
+            Input::Enter => Step::Done,
+            _ => Step::Continue,
+        }
+    }
+    fn preview(&self, cursor: DVec3, ctx: &Ctx) -> Vec<Geom> {
+        self.make(cursor, ctx).into_iter().collect()
+    }
+}
+
 /// Opens a block in the block editor: the insert under the cursor or
 /// selected, or a block by name.
 pub struct BEditCmd;
@@ -2098,7 +2278,7 @@ impl Command for ExplodeCmd {
             let Geom::Insert(ins) = &e.geom else { continue };
             // One level, as AutoCAD does: nested inserts stay inserts.
             let m = ins.matrix();
-            for c in &ins.block.ents {
+            for c in ins.shown() {
                 // Attribute values come out as text below; constant
                 // definitions as the text they show.
                 let geom = match &c.geom {

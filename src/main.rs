@@ -11,6 +11,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod acis;
 mod app;
 mod block;
 mod camera;
@@ -28,7 +29,9 @@ mod hangul;
 mod pick;
 mod render;
 mod session;
+mod solid;
 mod text;
+mod tolerance;
 mod tools;
 mod ui;
 

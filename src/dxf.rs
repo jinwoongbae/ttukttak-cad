@@ -34,6 +34,44 @@ impl Pair {
 }
 
 pub fn load(bytes: &[u8]) -> Result<(Document, LoadReport), String> {
+    load_with(bytes, Extra::default())
+}
+
+/// A dynamic block's visibility parameter as stored: entity handles.
+#[derive(Clone, Debug, Default)]
+pub struct VisParam {
+    pub name: String,
+    /// Every entity the states switch on and off.
+    pub all: Vec<String>,
+    /// Each state's name and the entities it shows.
+    pub states: Vec<(String, Vec<String>)>,
+}
+
+/// A handle as a lookup key: upper case, no leading zeros.
+pub fn handle_key(h: &str) -> String {
+    let h = h.trim().trim_start_matches('0').to_ascii_uppercase();
+    if h.is_empty() { "0".into() } else { h }
+}
+
+/// ACIS data of a solid, read some other way than from its DXF groups.
+#[derive(Clone, Debug)]
+pub enum Acis {
+    /// SAT text lines.
+    Sat(Vec<String>),
+    /// SAB binary, header included.
+    Sab(Vec<u8>),
+}
+
+/// What the DWG converter leaves out of its DXF, got another way.
+#[derive(Default)]
+pub struct Extra {
+    pub vis: Vec<VisParam>,
+    /// Entity handle → its ACIS data.
+    pub acis: HashMap<String, Acis>,
+}
+
+/// Like `load`, with what the DWG converter leaves out of its DXF.
+pub fn load_with(bytes: &[u8], extra: Extra) -> Result<(Document, LoadReport), String> {
     if bytes.starts_with(b"AutoCAD Binary DXF") {
         return Err("바이너리 DXF는 아직 지원하지 않습니다. ASCII DXF로 저장해 주세요.".into());
     }
@@ -41,7 +79,7 @@ pub fn load(bytes: &[u8]) -> Result<(Document, LoadReport), String> {
     let text = unescape_unicode(text);
     let pairs = parse_pairs(&text)?;
     let mut report = LoadReport { encoding, ..Default::default() };
-    let doc = build(&pairs, &mut report);
+    let doc = build(&pairs, &mut report, extra);
     Ok((doc, report))
 }
 
@@ -169,12 +207,14 @@ fn split_entities(pairs: &[Pair]) -> Vec<RawEnt> {
     out
 }
 
-fn build(pairs: &[Pair], report: &mut LoadReport) -> Document {
+fn build(pairs: &[Pair], report: &mut LoadReport, extra: Extra) -> Document {
+    let Extra { mut vis, acis } = extra;
     let mut doc = Document::default();
     doc.layer_index("0");
     let mut raw_blocks: HashMap<String, Block> = HashMap::new();
     let mut entities: Vec<RawEnt> = Vec::new();
     let mut image_files: HashMap<String, String> = HashMap::new();
+    let mut tables = Tables::default();
 
     // Walk sections.
     let mut i = 0;
@@ -188,7 +228,7 @@ fn build(pairs: &[Pair], report: &mut LoadReport) -> Document {
             }
             let body = &pairs[start.min(end)..end];
             match name.as_str() {
-                "TABLES" => read_layers(body, &mut doc),
+                "TABLES" => tables = read_layers(body, &mut doc),
                 "HEADER" => {
                     if let Some(k) = body.iter().position(|p| p.code == 9 && p.value.trim() == "$LTSCALE")
                         && let Some(v) = body.get(k + 1).filter(|p| p.code == 40)
@@ -210,6 +250,7 @@ fn build(pairs: &[Pair], report: &mut LoadReport) -> Document {
                             // Whether outlines show (frames).
                             "WIPEOUTVARIABLES" => doc.wipeout_frame = o.i(70, 1) != 0,
                             "RASTERVARIABLES" => doc.image_frame = o.i(70, 1) != 0,
+                            "BLOCKVISIBILITYPARAMETER" => vis.push(read_visibility(&o)),
                             _ => {}
                         }
                     }
@@ -222,9 +263,12 @@ fn build(pairs: &[Pair], report: &mut LoadReport) -> Document {
         }
     }
 
-    let blocks = Blocks { raw: raw_blocks, built: RefCell::new(HashMap::new()), building: RefCell::new(HashSet::new()), image_files };
+    // Frozen copies of dynamic blocks, by the name of what they came from.
+    let rep_source: HashMap<String, String> = tables.rep_source.iter().filter_map(|(anon, h)| Some((anon.clone(), tables.record_names.get(h)?.clone()))).collect();
+    vis.retain(|v| !v.states.is_empty());
+    let blocks = Blocks { raw: raw_blocks, built: RefCell::new(HashMap::new()), building: RefCell::new(HashSet::new()), image_files, dim_text: tables.dim_text, acis, switched: vis.iter().flat_map(|v| v.all.iter().cloned()).collect(), vis, rep_source };
     let ctx = InsertCtx { m: DMat4::IDENTITY, layer: None, color: EntColor::ByLayer};
-    emit_all(&entities, &blocks, &ctx, &mut doc, report);
+    emit_all(&entities, &blocks, &ctx, &mut doc, report, None);
     // Named blocks nothing inserts are kept too (a block library).
     let mut names: Vec<&String> = blocks.raw.keys().filter(|n| !n.starts_with('*')).collect();
     names.sort();
@@ -243,6 +287,14 @@ struct Blocks {
     building: RefCell<HashSet<String>>,
     /// IMAGEDEF handle → linked file.
     image_files: HashMap<String, String>,
+    /// Dimension style (upper case) → text height, scale applied.
+    dim_text: HashMap<String, f64>,
+    vis: Vec<VisParam>,
+    acis: HashMap<String, Acis>,
+    /// Every entity some visibility state switches.
+    switched: HashSet<String>,
+    /// "*U" block → the dynamic block it is a copy of.
+    rep_source: HashMap<String, String>,
 }
 
 impl Blocks {
@@ -257,19 +309,55 @@ impl Blocks {
         // Read the contents as entities of their own, in block coordinates.
         let saved = std::mem::take(&mut doc.entities);
         let ctx = InsertCtx { m: DMat4::IDENTITY, layer: None, color: EntColor::ByBlock};
-        emit_all(&raw.ents, self, &ctx, doc, report);
+        let mut marks = Vec::new();
+        emit_all(&raw.ents, self, &ctx, doc, report, Some(&mut marks));
         let ents = std::mem::replace(&mut doc.entities, saved);
         self.building.borrow_mut().remove(name);
-        let b = Arc::new(crate::doc::Block { name: name.to_string(), base: raw.base, ents });
+        let vis = self.visibility(&marks, ents.len());
+        let source = self.rep_source.get(name).filter(|s| *s != name).and_then(|s| self.def(s, doc, report)).filter(|s| s.vis.is_some());
+        let b = Arc::new(crate::doc::Block { name: name.to_string(), base: raw.base, ents, vis, source });
         self.built.borrow_mut().insert(name.to_string(), b.clone());
         doc.blocks.push(b.clone());
         Some(b)
     }
 }
 
-fn read_layers(body: &[Pair], doc: &mut Document) {
+/// Layers, linetypes and text styles into `doc`; dimension styles' text
+/// heights returned.
+#[derive(Default)]
+struct Tables {
+    /// Dimension style (upper case) → text height, scale applied.
+    dim_text: HashMap<String, f64>,
+    /// Block record handle → block name.
+    record_names: HashMap<String, String>,
+    /// Anonymous block → handle of the dynamic block it shows.
+    rep_source: HashMap<String, String>,
+}
+
+fn read_layers(body: &[Pair], doc: &mut Document) -> Tables {
     let mut styles: Vec<TextStyle> = Vec::new();
+    let mut t = Tables::default();
+    let dim_text = &mut t.dim_text;
     for e in split_entities(body) {
+        if e.kind == "BLOCK_RECORD" {
+            if let (Some(h), Some(name)) = (e.s(5), e.s(2)) {
+                t.record_names.insert(handle_key(h), name.to_string());
+                if let Some(k) = e.pairs.iter().position(|p| p.code == 1001 && p.value.trim() == "AcDbBlockRepBTag")
+                    && let Some(src) = e.pairs[k + 1..].iter().take_while(|p| p.code != 1001).find(|p| p.code == 1005)
+                {
+                    t.rep_source.insert(name.to_string(), handle_key(&src.value));
+                }
+            }
+            continue;
+        }
+        if e.kind == "DIMSTYLE" {
+            if let Some(name) = e.s(2) {
+                let scale = e.f(40, 1.0);
+                let scale = if scale > 0.0 { scale } else { 1.0 };
+                dim_text.insert(name.trim().to_uppercase(), e.f(140, 2.5) * scale);
+            }
+            continue;
+        }
         if e.kind == "STYLE" {
             let name = e.s(2).unwrap_or("").to_string();
             // Flag 1 = shape file, not a text style.
@@ -321,6 +409,60 @@ fn read_layers(body: &[Pair], doc: &mut Document) {
         doc.current_style = styles.iter().position(|s| s.name.eq_ignore_ascii_case("standard")).unwrap_or(0);
         doc.styles = styles;
     }
+    t
+}
+
+fn read_visibility(o: &RawEnt) -> VisParam {
+    let mut v = VisParam::default();
+    let start = o.pairs.iter().position(|p| p.code == 100 && p.value.trim() == "AcDbBlockVisibilityParameter").unwrap_or(0);
+    for p in &o.pairs[start..] {
+        match p.code {
+            301 => v.name = p.value.trim().to_string(),
+            331 => v.all.push(handle_key(&p.value)),
+            303 => v.states.push((p.value.trim().to_string(), Vec::new())),
+            332 => {
+                if let Some(s) = v.states.last_mut() {
+                    s.1.push(handle_key(&p.value));
+                }
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+impl Blocks {
+    /// Visibility states of a block whose entities came from `marks`
+    /// (handle, first entity it made).
+    fn visibility(&self, marks: &[(String, usize)], count: usize) -> Option<Arc<crate::doc::Visibility>> {
+        if !marks.iter().any(|(h, _)| self.switched.contains(h)) {
+            return None;
+        }
+        let p = self.vis.iter().find(|p| marks.iter().any(|(h, _)| p.all.contains(h)))?;
+        let mut shown = vec![vec![true; count]; p.states.len()];
+        for (k, (h, start)) in marks.iter().enumerate() {
+            if !p.all.contains(h) {
+                continue;
+            }
+            let end = marks.get(k + 1).map_or(count, |m| m.1);
+            for (s, (_, members)) in p.states.iter().enumerate() {
+                let on = members.contains(h);
+                shown[s][*start..end].iter_mut().for_each(|x| *x = on);
+            }
+        }
+        Some(Arc::new(crate::doc::Visibility { name: p.name.clone(), states: p.states.iter().map(|s| s.0.clone()).collect(), shown }))
+    }
+}
+
+/// A dimension variable overridden on the entity (ACAD DSTYLE xdata).
+fn dstyle_override(e: &RawEnt, var: i64) -> Option<f64> {
+    let k = e.pairs.iter().position(|p| p.code == 1001 && p.value.trim() == "ACAD")?;
+    let data = &e.pairs[k + 1..];
+    let data = &data[..data.iter().position(|p| p.code == 1001).unwrap_or(data.len())];
+    if !data.iter().any(|p| p.code == 1000 && p.value.trim() == "DSTYLE") {
+        return None;
+    }
+    data.windows(2).find(|w| w[0].code == 1070 && w[0].i() == var && w[1].code == 1040).map(|w| w[1].f())
 }
 
 fn style_of(doc: &Document, e: &RawEnt) -> TextStyle {
@@ -733,17 +875,21 @@ struct InsertCtx {
     color: EntColor,
 }
 
-fn emit_all(ents: &[RawEnt], blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report: &mut LoadReport) {
+/// `marks` collects each entity's handle and the first entity made from it.
+fn emit_all(ents: &[RawEnt], blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report: &mut LoadReport, mut marks: Option<&mut Vec<(String, usize)>>) {
     let mut i = 0;
     while i < ents.len() {
         let e = &ents[i];
+        if let Some(m) = marks.as_deref_mut() {
+            m.push((handle_key(e.s(5).unwrap_or("")), doc.entities.len()));
+        }
         if e.kind == "POLYLINE" {
             // Old-style polyline: VERTEX entities follow until SEQEND.
             let mut j = i + 1;
             while j < ents.len() && ents[j].kind == "VERTEX" {
                 j += 1;
             }
-            emit_old_polyline(e, &ents[i + 1..j], ctx, doc);
+            emit_old_polyline(e, &ents[i + 1..j], ctx, doc, blocks);
             i = if j < ents.len() && ents[j].kind == "SEQEND" { j + 1 } else { j };
             continue;
         }
@@ -795,9 +941,14 @@ fn ocs_to_wcs(p: DVec3, normal: DVec3) -> DVec3 {
     ax * p.x + ay * p.y + normal * p.z
 }
 
+/// Invisible and left out, unless a dynamic block's state shows it.
+fn hidden(e: &RawEnt, blocks: &Blocks) -> bool {
+    e.i(60, 0) == 1 && !e.s(5).is_some_and(|h| blocks.switched.contains(&handle_key(h)))
+}
+
 fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report: &mut LoadReport) {
     // Group 60 = 1: invisible (hidden states of dynamic blocks and the like).
-    if e.i(60, 0) == 1 {
+    if hidden(e, blocks) {
         return;
     }
     match e.kind.as_str() {
@@ -990,13 +1141,63 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
             };
             push(doc, e, ctx, Geom::AttDef(Box::new(a)));
         }
+        "3DSOLID" | "REGION" | "BODY" => {
+            let kind = match e.kind.as_str() {
+                "REGION" => crate::doc::SolidKind::Region,
+                "BODY" => crate::doc::SolidKind::Body,
+                _ => crate::doc::SolidKind::Solid,
+            };
+            // From the DWG reader, or the entity's own encrypted lines.
+            let data = e.s(5).and_then(|h| blocks.acis.get(&handle_key(h)).cloned()).or_else(|| {
+                let mut lines: Vec<String> = Vec::new();
+                let start = e.pairs.iter().position(|p| p.code == 100 && p.value.trim() == "AcDbModelerGeometry")?;
+                for p in &e.pairs[start..] {
+                    match p.code {
+                        1 => lines.push(p.value.clone()),
+                        3 => {
+                            if let Some(l) = lines.last_mut() {
+                                l.push_str(&p.value);
+                            }
+                        }
+                        100 if p.value.trim() != "AcDbModelerGeometry" => break,
+                        _ => {}
+                    }
+                }
+                (!lines.is_empty()).then(|| Acis::Sat(lines.iter().map(|l| crate::acis::decrypt(l)).collect()))
+            });
+            let solid = data.and_then(|d| match d {
+                Acis::Sat(lines) => {
+                    let mesh = crate::acis::tessellate_sat(&lines.join("\n"))?;
+                    Some(crate::solid::from_acis(kind, mesh, Some(lines)))
+                }
+                Acis::Sab(bytes) => Some(crate::solid::from_acis(kind, crate::acis::tessellate_sab(&bytes)?, None)),
+            });
+            match solid {
+                Some(s) => push(doc, e, ctx, Geom::Solid(Box::new(s))),
+                None => *report.unsupported.entry(e.kind.clone()).or_default() += 1,
+            }
+        }
+        "TOLERANCE" => {
+            let style = e.s(3).unwrap_or("Standard").trim().to_string();
+            let scale = dstyle_override(e, 40).filter(|s| *s > 0.0).unwrap_or(1.0);
+            let height = dstyle_override(e, 140).map(|h| h * scale).or_else(|| blocks.dim_text.get(&style.to_uppercase()).copied()).filter(|h| *h > 0.0).unwrap_or(2.5);
+            let normal = DVec3::new(e.f(210, 0.0), e.f(220, 0.0), e.f(230, 1.0)).normalize_or(DVec3::Z);
+            let t = crate::doc::Tolerance {
+                text: e.s(1).unwrap_or("").to_string(),
+                pos: DVec3::new(e.f(10, 0.0), e.f(20, 0.0), e.f(30, 0.0)),
+                dir: DVec3::new(e.f(11, 1.0), e.f(21, 0.0), e.f(31, 0.0)).normalize_or(DVec3::X),
+                normal,
+                height,
+            };
+            push(doc, e, ctx, Geom::Tolerance(Box::new(t)));
+        }
         "SEQEND" | "VIEWPORT" => {}
         other => *report.unsupported.entry(other.to_string()).or_default() += 1,
     }
 }
 
 fn emit_insert(e: &RawEnt, attribs: &[RawEnt], blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report: &mut LoadReport) {
-    if e.i(60, 0) == 1 {
+    if hidden(e, blocks) {
         return;
     }
     let Some(name) = e.s(2) else { return };
@@ -1087,7 +1288,7 @@ fn push_group(doc: &mut Document, e: &RawEnt, ctx: &InsertCtx, name: &str, mut e
     for p in &mut ents {
         p.linetype = "BYBLOCK".into();
     }
-    let block = Arc::new(crate::doc::Block { name: name.into(), base: DVec3::ZERO, ents });
+    let block = Arc::new(crate::doc::Block::new(name, DVec3::ZERO, ents));
     push(doc, e, ctx, Geom::Insert(Box::new(crate::doc::Insert::new(block, DVec3::ZERO))));
 }
 
@@ -1251,8 +1452,8 @@ fn emit_mleader(e: &RawEnt, ctx: &InsertCtx, doc: &mut Document) {
     push_group(doc, e, ctx, "*MLEADER", ents);
 }
 
-fn emit_old_polyline(e: &RawEnt, verts: &[RawEnt], ctx: &InsertCtx, doc: &mut Document) {
-    if e.i(60, 0) == 1 {
+fn emit_old_polyline(e: &RawEnt, verts: &[RawEnt], ctx: &InsertCtx, doc: &mut Document, blocks: &Blocks) {
+    if hidden(e, blocks) {
         return;
     }
     let flags = e.i(70, 0);
@@ -1314,6 +1515,67 @@ fn emit_old_polyline(e: &RawEnt, verts: &[RawEnt], ctx: &InsertCtx, doc: &mut Do
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dynamic block "램프" with two states and its frozen copy "*U5".
+    fn dynamic_sample() -> String {
+        let pairs: &[(i32, &str)] = &[
+            (0, "SECTION"), (2, "TABLES"), (0, "TABLE"), (2, "BLOCK_RECORD"),
+            (0, "BLOCK_RECORD"), (5, "1F"), (2, "램프"),
+            (0, "BLOCK_RECORD"), (5, "2A"), (2, "*U5"), (1001, "AcDbBlockRepBTag"), (1070, "1"), (1005, "1F"),
+            (0, "ENDTAB"), (0, "ENDSEC"),
+            (0, "SECTION"), (2, "BLOCKS"),
+            (0, "BLOCK"), (2, "램프"), (10, "0"), (20, "0"), (30, "0"),
+            (0, "LINE"), (5, "A1"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0"),
+            (0, "CIRCLE"), (5, "A2"), (8, "0"), (10, "5"), (20, "5"), (40, "2"),
+            (0, "POINT"), (5, "A3"), (8, "0"), (10, "0"), (20, "0"),
+            (0, "ENDBLK"),
+            (0, "BLOCK"), (2, "*U5"), (10, "0"), (20, "0"), (30, "0"),
+            (0, "CIRCLE"), (5, "B1"), (8, "0"), (10, "5"), (20, "5"), (40, "2"),
+            (0, "POINT"), (5, "B2"), (8, "0"), (10, "0"), (20, "0"),
+            (0, "ENDBLK"), (0, "ENDSEC"),
+            (0, "SECTION"), (2, "ENTITIES"),
+            (0, "INSERT"), (8, "0"), (2, "*U5"), (10, "100"), (20, "0"), (30, "0"),
+            (0, "ENDSEC"),
+            (0, "SECTION"), (2, "OBJECTS"),
+            (0, "BLOCKVISIBILITYPARAMETER"), (5, "C1"), (100, "AcDbBlockVisibilityParameter"), (281, "1"), (301, "모양"), (302, ""),
+            (93, "2"), (331, "A1"), (331, "A2"),
+            (92, "2"), (303, "선"), (94, "1"), (332, "A1"), (95, "0"), (303, "원"), (94, "1"), (332, "A2"), (95, "0"),
+            (0, "ENDSEC"), (0, "EOF"),
+        ];
+        pairs.iter().map(|(c, v)| format!("{c}\n{v}\n")).collect()
+    }
+
+    #[test]
+    fn reads_visibility_states_of_dynamic_blocks() {
+        let (doc, _) = load(dynamic_sample().as_bytes()).unwrap();
+        let lamp = doc.blocks.iter().find(|b| b.name == "램프").unwrap();
+        let v = lamp.vis.as_ref().unwrap();
+        assert_eq!(v.name, "모양");
+        assert_eq!(v.states, ["선", "원"]);
+        // The point is in no state's list: it always shows.
+        assert_eq!(v.shown, [vec![true, false, true], vec![false, true, true]]);
+        let Geom::Insert(ins) = &doc.entities[0].geom else { panic!() };
+        assert_eq!(ins.block.name, "*U5");
+        let src = ins.block.source.as_ref().unwrap();
+        assert!(Arc::ptr_eq(src, lamp));
+        assert_eq!(crate::block::guess_state(src, &ins.block), Some(1));
+
+        // Switch to the other state: the line and the point show.
+        let mut sw = (**ins).clone();
+        crate::block::switch_block(&mut sw, src.clone());
+        sw.state = 0;
+        let kinds: Vec<&str> = crate::block::leaves(&sw).iter().map(|l| l.geom.kind_name()).collect();
+        assert_eq!(kinds, ["선", "점"]);
+        // Saved, it is a plain block of those two others can read.
+        let mut out = doc.clone();
+        out.entities[0].geom = Geom::Insert(Box::new(sw));
+        let (back, _) = load(&crate::dxf_r2000::write(&out)).unwrap();
+        let Geom::Insert(b) = &back.entities[0].geom else { panic!() };
+        let kinds: Vec<&str> = b.block.ents.iter().map(|e| e.geom.kind_name()).collect();
+        assert_eq!(kinds, ["선", "점"]);
+        assert!(b.block.name.starts_with("*U"));
+        assert!(b.pos.distance(DVec3::new(100.0, 0.0, 0.0)) < 1e-12);
+    }
 
     const SAMPLE: &str = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n0\nLAYER\n2\n벽체\n62\n1\n70\n0\n0\nENDTAB\n0\nENDSEC\n\
 0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nBOX\n10\n0\n20\n0\n30\n0\n0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\nENDBLK\n0\nENDSEC\n\

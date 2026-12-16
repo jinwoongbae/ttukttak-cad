@@ -1,11 +1,12 @@
 [package]
 name = "ttukttak-cad"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "뚝딱캐드 — 무료 2D/3D CAD"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+boolmesh = "0.2.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 eframe = { version = "0.38.1", features = ["persistence"] }
 encoding_rs = "0.8.44"
@@ -15,6 +16,8 @@ lyon_tessellation = "1.0.23"
 png = "0.18.1"
 pollster = "1.0.3"
 rfd = "0.18.0"
+serde_json = "1"
+spade = "2"
 ttf-parser = "0.25.1"
 
 [build-dependencies]
