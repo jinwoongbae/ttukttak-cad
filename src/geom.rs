@@ -260,6 +260,7 @@ fn closed_ring(mut pts: Vec<DVec3>) -> Vec<DVec3> {
 pub fn strips(g: &Geom) -> Vec<Vec<DVec3>> {
     match g {
         Geom::Point(_) => Vec::new(),
+        Geom::Viewport(v) => vec![closed_ring(v.outline())],
         Geom::Image(img) => vec![closed_ring(img.outline())],
         Geom::Wipeout(pts) => vec![closed_ring(pts.clone())],
         Geom::Tolerance(t) => crate::tolerance::layout(t).strokes,
@@ -345,7 +346,7 @@ impl Prim {
 pub fn prims(g: &Geom) -> Vec<Prim> {
     match g {
         Geom::Point(_) => Vec::new(),
-        Geom::Image(_) | Geom::Wipeout(_) => strips(g).iter().flat_map(|s| s.windows(2).map(|w| Prim::Seg(w[0], w[1])).collect::<Vec<_>>()).collect(),
+        Geom::Image(_) | Geom::Wipeout(_) | Geom::Viewport(_) => strips(g).iter().flat_map(|s| s.windows(2).map(|w| Prim::Seg(w[0], w[1])).collect::<Vec<_>>()).collect(),
         Geom::Line(a, b) => vec![Prim::Seg(*a, *b)],
         Geom::XLine { base, dir, ray } => {
             let (a, b) = xline_ends(*base, *dir, *ray);
@@ -553,6 +554,12 @@ pub fn transform(g: &Geom, m: &DMat4) -> Geom {
         Geom::Point(p) => Geom::Point(tp(*p)),
         Geom::Image(img) => Geom::Image(Box::new(crate::doc::Image { pos: tp(img.pos), u: lin * img.u, v: lin * img.v, ..(**img).clone() })),
         Geom::Wipeout(pts) => Geom::Wipeout(pts.iter().map(|p| tp(*p)).collect()),
+        // A window moves and sizes on the sheet; what it shows keeps its scale.
+        Geom::Viewport(v) => {
+            let k = lin.y_axis.length();
+            let clip = v.clip.as_ref().map(|c| c.iter().map(|p| tp(p.extend(v.center.z)).truncate()).collect());
+            Geom::Viewport(Box::new(crate::doc::Viewport { center: tp(v.center), width: v.width * sx, height: v.height * k, view_height: v.view_height * k, clip, ..(**v).clone() }))
+        }
         Geom::Solid(s) => Geom::Solid(Box::new(crate::solid::transform(s, m))),
         Geom::Tolerance(t) => {
             // Mirrored frames stay readable, as AutoCAD keeps them.
@@ -726,6 +733,7 @@ pub fn grips(g: &Geom) -> Vec<DVec3> {
         // The corner the picture hangs from, and the far corner that sizes it.
         Geom::Image(img) => vec![img.pos, img.pos + img.u * img.size[0] + img.v * img.size[1]],
         Geom::Wipeout(pts) => pts.clone(),
+        Geom::Viewport(v) => vec![v.center, v.corners()[2]],
         Geom::Circle { center, radius, normal } => {
             let mut v = vec![*center];
             v.extend((0..4).map(|i| point_on_circle(*center, *radius, *normal, i as f64 * TAU / 4.0)));
@@ -782,6 +790,26 @@ pub fn apply_grip(g: &Geom, i: usize, p: DVec3) -> Geom {
                 *q = p;
             }
         }
+        // Centre moves it; the corner sizes the window, the scale stays.
+        Geom::Viewport(v) => match i {
+            0 => v.center = p,
+            _ => {
+                let (w, h) = ((p.x - v.center.x).abs() * 2.0, (p.y - v.center.y).abs() * 2.0);
+                if w > 1e-9 && h > 1e-9 {
+                    // A clip outline stretches with the window.
+                    let (kx, ky) = (w / v.width.max(1e-12), h / v.height.max(1e-12));
+                    let c = v.center.truncate();
+                    if let Some(clip) = &mut v.clip {
+                        for q in clip.iter_mut() {
+                            *q = c + (*q - c) * glam::DVec2::new(kx, ky);
+                        }
+                    }
+                    v.view_height *= h / v.height.max(1e-12);
+                    v.width = w;
+                    v.height = h;
+                }
+            }
+        },
         Geom::Line(a, b) => match i {
             0 => *a = p,
             2 => *b = p,

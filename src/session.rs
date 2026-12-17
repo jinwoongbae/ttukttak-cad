@@ -59,6 +59,10 @@ pub struct Session {
     coalesce: Option<u64>,
     /// Set while a block is open in the block editor.
     pub block_edit: Option<BlockEdit>,
+    /// The model's geometry while a sheet is shown, for its viewports, and
+    /// what it was built from.
+    pub model_cache: Option<GeomCache>,
+    model_key: (usize, usize, u64),
 }
 
 impl Default for Session {
@@ -83,6 +87,8 @@ impl Default for Session {
             hover: None,
             coalesce: None,
             block_edit: None,
+            model_cache: None,
+            model_key: (0, 0, 0),
         }
     }
 }
@@ -106,7 +112,89 @@ impl Session {
 
     fn changed(&mut self) {
         self.cache = GeomCache::build(&self.doc);
+        self.refresh_model_cache();
         self.version += 1;
+    }
+
+    /// Rebuilds the model's geometry when a sheet is shown and the model
+    /// (or the layers and linetypes that draw it) is not what it was.
+    fn refresh_model_cache(&mut self) {
+        if self.doc.space.is_none() {
+            self.model_cache = None;
+            return;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for l in &self.doc.layers {
+            (&l.name, &l.linetype).hash(&mut h);
+        }
+        self.doc.ltscale.to_bits().hash(&mut h);
+        self.doc.linetypes.len().hash(&mut h);
+        let m = self.doc.model_entities();
+        let key = (m.as_ptr() as usize, m.len(), h.finish());
+        if self.model_cache.is_none() || key != self.model_key {
+            self.model_cache = Some(GeomCache::build_for(&self.doc, m));
+            self.model_key = key;
+        }
+    }
+
+    /// Adds an empty sheet after the others; returns its index.
+    pub fn add_layout(&mut self) -> usize {
+        let name = self.doc.new_layout_name();
+        let order = self.doc.layouts.iter().map(|l| l.order).max().unwrap_or(0) + 1;
+        self.edit_doc(None, |d| d.layouts.push(crate::doc::Layout { name, order, entities: Vec::new(), limits: None }));
+        self.info(format!("배치를 추가했습니다: {}", self.doc.layouts.last().unwrap().name));
+        self.doc.layouts.len() - 1
+    }
+
+    /// Renames sheet `k`; refused when another sheet has the name.
+    pub fn rename_layout(&mut self, k: usize, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || k >= self.doc.layouts.len() {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("Model") || name == "모형" || self.doc.layouts.iter().enumerate().any(|(j, l)| j != k && l.name.eq_ignore_ascii_case(name)) {
+            self.error(format!("이미 있는 이름입니다: {name}"));
+            return false;
+        }
+        let name = name.to_string();
+        self.edit_doc(None, |d| d.layouts[k].name = name);
+        true
+    }
+
+    /// Deletes sheet `k` with everything on it; shows the model if it was shown.
+    pub fn delete_layout(&mut self, k: usize) {
+        if k >= self.doc.layouts.len() || self.block_edit.is_some() {
+            return;
+        }
+        if self.doc.space == Some(k) {
+            self.set_space(None);
+        }
+        let name = self.doc.layouts[k].name.clone();
+        self.edit_doc(None, |d| {
+            d.layouts.remove(k);
+            if let Some(j) = d.space
+                && j > k
+            {
+                d.space = Some(j - 1);
+            }
+        });
+        self.info(format!("배치를 지웠습니다: {name}"));
+    }
+
+    /// Shows model space (`None`) or sheet `k`. Not an edit: it is not undone.
+    pub fn set_space(&mut self, to: Option<usize>) {
+        if self.block_edit.is_some() || to == self.doc.space {
+            return;
+        }
+        self.cancel();
+        self.clear_selection();
+        self.doc.set_space(to);
+        // Undo steps were taken in the other space; their indices no longer fit.
+        for d in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            d.set_space(to);
+        }
+        self.changed();
     }
 
     pub fn info(&mut self, s: impl Into<String>) {
@@ -691,6 +779,37 @@ mod tests {
         // Undo brings the insert back.
         s.undo();
         assert!(matches!(s.doc.entities[1].geom, Geom::Insert(_)));
+    }
+
+    #[test]
+    fn sheets_made_renamed_and_deleted() {
+        let mut s = Session::default();
+        run(&mut s, &["REC", "0,0", "200,100"]);
+        // A viewport only on a sheet.
+        run(&mut s, &["MVIEW", "0,0", "100,100"]);
+        assert_eq!(s.doc.entities.len(), 1);
+        let k = s.add_layout();
+        assert_eq!(s.doc.layouts[k].name, "배치1");
+        s.set_space(Some(k));
+        assert!(s.doc.entities.is_empty() && s.model_cache.is_some());
+        run(&mut s, &["MVIEW", "10,10", "110,60"]);
+        let Some(Geom::Viewport(v)) = s.doc.entities.first().map(|e| &e.geom) else { panic!("no viewport") };
+        // The whole model (200 x 100) fits the 100 x 50 window.
+        let m = v.model_to_sheet();
+        for (p, q) in [(DVec3::ZERO, DVec3::new(10.0, 10.0, 0.0)), (DVec3::new(200.0, 100.0, 0.0), DVec3::new(110.0, 60.0, 0.0))] {
+            let got = m.transform_point3(p).truncate();
+            assert!(got.distance(q.truncate()) < 3.0, "{p} → {got}");
+        }
+        assert!(s.rename_layout(k, "평면도"));
+        let k2 = s.add_layout();
+        assert!(!s.rename_layout(k2, "평면도"), "names are unique");
+        s.delete_layout(k);
+        assert_eq!(s.doc.space, None, "back to the model");
+        assert_eq!(s.doc.layouts.len(), 1);
+        assert_eq!(s.doc.entities.len(), 1);
+        s.undo();
+        assert_eq!(s.doc.layouts[0].name, "평면도");
+        assert_eq!(s.doc.layout_entities(0).len(), 1, "the sheet comes back with its viewport");
     }
 
     #[test]

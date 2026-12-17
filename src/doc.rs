@@ -318,6 +318,8 @@ pub enum SolidKind {
     Solid,
     Region,
     Body,
+    /// A surface (EXTRUDEDSURFACE and the like): ACIS like a body.
+    Surface,
 }
 
 impl SolidKind {
@@ -325,7 +327,7 @@ impl SolidKind {
         match self {
             SolidKind::Solid => "3DSOLID",
             SolidKind::Region => "REGION",
-            SolidKind::Body => "BODY",
+            SolidKind::Body | SolidKind::Surface => "BODY",
         }
     }
 }
@@ -406,10 +408,80 @@ pub enum Geom {
     Wipeout(Vec<DVec3>),
     Tolerance(Box<Tolerance>),
     Solid(Box<Solid>),
+    /// A window in a layout onto model space (VIEWPORT).
+    Viewport(Box<Viewport>),
 }
 
-/// A linked raster image. The picture is not stored in the drawing, only
-/// where its file is and where it lies.
+/// A layout's window onto model space: where it sits on the sheet and
+/// which part of the model it shows, at what scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Viewport {
+    /// Centre on the sheet, and the window's size there.
+    pub center: DVec3,
+    pub width: f64,
+    pub height: f64,
+    /// What it looks at: the target, the direction from the target to the
+    /// eye, the centre of the view (in view coordinates) and how much model
+    /// height fits in the window.
+    pub target: DVec3,
+    pub dir: DVec3,
+    pub view_center: glam::DVec2,
+    pub view_height: f64,
+    /// Turn of the view, radians.
+    pub twist: f64,
+    pub on: bool,
+    /// Layers hidden in this viewport only, by name.
+    pub frozen: Vec<String>,
+    /// A non-rectangular window: its outline on the sheet.
+    pub clip: Option<Vec<glam::DVec2>>,
+}
+
+impl Viewport {
+    /// Model space → sheet: the model as this window shows it, flattened
+    /// onto the sheet (a hair below it, so the sheet's own lines stay on top).
+    pub fn model_to_sheet(&self) -> glam::DMat4 {
+        use glam::{DMat4, DVec4};
+        let dir = self.dir.normalize_or(DVec3::Z);
+        let (ax, ay) = ocs_axes(dir);
+        let s = self.height / self.view_height.max(1e-12);
+        let (st, ct) = self.twist.sin_cos();
+        // Rows of the linear part: twist applied to the view axes.
+        let rx = ax * ct - ay * st;
+        let ry = ax * st + ay * ct;
+        let view = DMat4::from_cols(DVec4::new(rx.x, ry.x, 0.0, 0.0), DVec4::new(rx.y, ry.y, 0.0, 0.0), DVec4::new(rx.z, ry.z, 0.0, 0.0), DVec4::new(0.0, 0.0, 0.0, 1.0));
+        DMat4::from_translation(self.center - DVec3::Z * 1e-3 * self.height.max(1.0))
+            * DMat4::from_scale(DVec3::new(s, s, 0.0))
+            * DMat4::from_translation(-self.view_center.extend(0.0))
+            * view
+            * DMat4::from_translation(-self.target)
+    }
+    /// The window's outline on the sheet: its clip, or its rectangle.
+    pub fn outline(&self) -> Vec<DVec3> {
+        match &self.clip {
+            Some(c) => c.iter().map(|p| p.extend(self.center.z)).collect(),
+            None => self.corners().to_vec(),
+        }
+    }
+
+    pub fn corners(&self) -> [DVec3; 4] {
+        let (w, h) = (self.width / 2.0, self.height / 2.0);
+        [self.center + DVec3::new(-w, -h, 0.0), self.center + DVec3::new(w, -h, 0.0), self.center + DVec3::new(w, h, 0.0), self.center + DVec3::new(-w, h, 0.0)]
+    }
+}
+
+/// A layout (paper space sheet): its own entities, viewports among them.
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    pub name: String,
+    /// Tab position (1 = first sheet).
+    pub order: i64,
+    pub entities: Vec<Entity>,
+    /// The sheet's drawable area, when the drawing says.
+    pub limits: Option<(glam::DVec2, glam::DVec2)>,
+}
+
+/// A raster image: linked (the drawing names its file and where it lies)
+/// or, from a pasted OLE object, carried in the drawing itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     /// The file as the drawing names it; found next to the drawing too.
@@ -424,9 +496,23 @@ pub struct Image {
     /// Shown part, a polygon in pixel coordinates (DXF: from the top-left
     /// pixel's centre, y down); `None` = all of it.
     pub clip: Option<Vec<glam::DVec2>>,
+    /// A pasted OLE object (OLE2FRAME) this picture shows; saved back as
+    /// one. `path` is empty then.
+    pub ole: Option<std::sync::Arc<crate::ole::Ole>>,
+    /// A PDF/DWF/DGN underlay this picture shows a page of; saved back as
+    /// one. `path` is empty then.
+    pub underlay: Option<std::sync::Arc<crate::underlay::Underlay>>,
 }
 
 impl Image {
+    /// The picture carried with the drawing (pasted OLE object, rendered
+    /// underlay page) and a key for it, instead of a linked file.
+    pub fn embedded(&self) -> Option<(u64, std::sync::Arc<image::RgbaImage>)> {
+        if let Some(o) = &self.ole {
+            return o.picture.clone().map(|p| (o.id, p));
+        }
+        self.underlay.as_ref().and_then(|u| u.picture.clone().map(|p| (u.id, p)))
+    }
     /// A point given in pixel coordinates, in the drawing.
     pub fn at(&self, p: glam::DVec2) -> DVec3 {
         self.pos + self.u * (p.x + 0.5) + self.v * (self.size[1] - p.y - 0.5)
@@ -568,6 +654,7 @@ impl Geom {
     /// Korean display name of the entity type.
     pub fn kind_name(&self) -> &'static str {
         match self {
+            Geom::Viewport(_) => "뷰포트",
             Geom::Point(_) => "점",
             Geom::Line(..) => "선",
             Geom::Circle { .. } => "원",
@@ -582,6 +669,7 @@ impl Geom {
                 SolidKind::Solid => "3D 솔리드",
                 SolidKind::Region => "영역",
                 SolidKind::Body => "바디",
+                SolidKind::Surface => "곡면",
             },
             Geom::Ellipse(e) if e.is_closed() => "타원",
             Geom::Ellipse(_) => "타원형 호",
@@ -636,6 +724,12 @@ pub struct Document {
     /// Whether wipeouts and images show their outline.
     pub wipeout_frame: bool,
     pub image_frame: bool,
+    /// The drawing's sheets, in tab order.
+    pub layouts: Vec<Layout>,
+    /// The sheet being shown, if not model space: its entities are then in
+    /// `entities`, and the model's are set aside in `model_aside`.
+    pub space: Option<usize>,
+    pub model_aside: Vec<Entity>,
 }
 
 impl Default for Document {
@@ -653,11 +747,50 @@ impl Default for Document {
             folder: None,
             wipeout_frame: true,
             image_frame: true,
+            layouts: Vec::new(),
+            space: None,
+            model_aside: Vec::new(),
         }
     }
 }
 
 impl Document {
+    /// Model space's entities, wherever they are kept just now.
+    pub fn model_entities(&self) -> &[Entity] {
+        if self.space.is_some() { &self.model_aside } else { &self.entities }
+    }
+
+    /// A sheet's entities, wherever they are kept just now.
+    pub fn layout_entities(&self, k: usize) -> &[Entity] {
+        if self.space == Some(k) { &self.entities } else { self.layouts.get(k).map_or(&[], |l| &l.entities) }
+    }
+
+    /// Every entity of every space: the one shown, and those set aside.
+    pub fn all_entities(&self) -> impl Iterator<Item = &Entity> {
+        self.entities.iter().chain(&self.model_aside).chain(self.layouts.iter().flat_map(|l| l.entities.iter()))
+    }
+
+    pub fn all_entities_mut(&mut self) -> impl Iterator<Item = &mut Entity> {
+        self.entities.iter_mut().chain(self.model_aside.iter_mut()).chain(self.layouts.iter_mut().flat_map(|l| l.entities.iter_mut()))
+    }
+
+    /// Shows model space (`None`) or a sheet in `entities`.
+    pub fn set_space(&mut self, to: Option<usize>) {
+        if to == self.space || to.is_some_and(|k| k >= self.layouts.len()) {
+            return;
+        }
+        // Back to model space first.
+        if let Some(k) = self.space.take() {
+            let model = std::mem::take(&mut self.model_aside);
+            self.layouts[k].entities = std::mem::replace(&mut self.entities, model);
+        }
+        if let Some(k) = to {
+            let sheet = std::mem::take(&mut self.layouts[k].entities);
+            self.model_aside = std::mem::replace(&mut self.entities, sheet);
+            self.space = Some(k);
+        }
+    }
+
     pub fn style(&self, name: &str) -> Option<&TextStyle> {
         self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name))
     }
@@ -745,11 +878,20 @@ impl Document {
 
     /// Axis-aligned bounds of all visible geometry, if any.
     pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        self.bounds_of(&self.entities)
+    }
+
+    /// Bounds of the model, wherever it is kept just now.
+    pub fn model_bounds(&self) -> Option<(DVec3, DVec3)> {
+        self.bounds_of(self.model_entities())
+    }
+
+    fn bounds_of(&self, ents: &[Entity]) -> Option<(DVec3, DVec3)> {
         let mut lo = DVec3::splat(f64::INFINITY);
         let mut hi = DVec3::splat(f64::NEG_INFINITY);
         let mut any = false;
-        for (i, e) in self.entities.iter().enumerate() {
-            if !self.is_visible(i) {
+        for e in ents {
+            if !self.layers.get(e.layer).is_some_and(|l| l.visible) {
                 continue;
             }
             if let Some((a, b)) = geom_bounds(&e.geom) {
@@ -759,6 +901,11 @@ impl Document {
             }
         }
         any.then_some((lo, hi))
+    }
+
+    /// A fresh sheet name like "배치3".
+    pub fn new_layout_name(&self) -> String {
+        (1..).map(|i| format!("배치{i}")).find(|n| !self.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n))).unwrap()
     }
 
     /// A fresh layer name like "레이어1".

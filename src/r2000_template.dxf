@@ -1621,10 +1621,10 @@ Model
 350
 1A
   3
-Layout1
+{{LAYOUT1}}
 350
 1E
-  0
+{{LAYOUT_DICT}}  0
 DICTIONARY
   5
 E
@@ -1931,7 +1931,7 @@ A3
 100
 AcDbLayout
   1
-Layout1
+{{LAYOUT1}}
  70
 1
  71

@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   ttukttak-cad [drawing.dxf]
-//!   ttukttak-cad --shot <drawing.dxf> <out.png> [top|front|right|iso] [WxH]
+//!   ttukttak-cad --shot <drawing.dxf> <out.png> [top|front|right|iso] [WxH] [sheet:N]
 //!       Render a drawing headless to a PNG (for checking the renderer).
 //!   ttukttak-cad --script <script.txt> <out.png> [top|front|right|iso] [WxH]
 //!       Run command-line input (one entry per line; empty line = Enter)
@@ -20,6 +20,8 @@ mod dim;
 mod dxf;
 mod dwg;
 mod linetype;
+mod metafile;
+mod ole;
 mod dxf_r2000;
 mod dxf_write;
 mod edit;
@@ -27,12 +29,14 @@ mod geom;
 mod hatch;
 mod hangul;
 mod pick;
+mod proxy;
 mod render;
 mod session;
 mod solid;
 mod text;
 mod tolerance;
 mod tools;
+mod underlay;
 mod ui;
 
 use std::path::PathBuf;
@@ -96,9 +100,16 @@ fn shot_cmd(args: &[String]) -> Result<(), String> {
     crate::text::set_drawing_dir(std::path::Path::new(input).parent());
     let (doc, report) = dwg::load_path(std::path::Path::new(input)).map_err(|e| format!("{input}: {e}"))?;
     eprintln!("entities: {}, layers: {}, encoding: {}, unsupported: {:?}", doc.entities.len(), doc.layers.len(), report.encoding, report.unsupported);
+    eprintln!("layouts: {:?}", doc.layouts.iter().map(|l| (l.name.as_str(), l.entities.len())).collect::<Vec<_>>());
     let mut s = session::Session::default();
     s.set_document(doc, None);
-    let (view, w, h) = parse_view(rest);
+    // `sheet:N` shows the N-th layout (from 1) instead of the model.
+    let sheet = rest.iter().find_map(|a| a.strip_prefix("sheet:")?.parse::<usize>().ok());
+    if let Some(k) = sheet {
+        s.set_space(Some(k.saturating_sub(1)));
+    }
+    let rest: Vec<String> = rest.iter().filter(|a| !a.starts_with("sheet:")).cloned().collect();
+    let (view, w, h) = parse_view(&rest);
     render_png(&s, view, w, h, output)
 }
 
@@ -162,7 +173,7 @@ fn render_png(s: &session::Session, view: camera::StdView, w: u32, h: u32, outpu
         cam.fit(lo, hi, w as f64 / h as f64);
     }
     let mut vp = render::Viewport::new(&device);
-    vp.upload(&device, &queue, &s.doc, &s.cache, &s.sel, 1.0);
+    vp.upload(&device, &queue, &s.doc, &s.cache, s.model_cache.as_ref(), &s.sel, 1.0);
     vp.render(&device, &queue, &cam, [w, h], 1.0, true, &[]);
     let (w, h, px) = vp.read_pixels(&device, &queue).ok_or("읽기 실패")?;
 

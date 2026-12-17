@@ -13,6 +13,8 @@ use glam::{DVec2, DVec3};
 const TEMPLATE: &str = include_str!("r2000_template.dxf");
 /// Handles fixed by the template.
 const MODEL_SPACE: &str = "17";
+/// The template's *Paper_Space block record (the first sheet's).
+const PAPER_SPACE: &str = "1B";
 const LAYER_TABLE: &str = "1";
 const LTYPE_TABLE: &str = "2";
 const STYLE_TABLE: &str = "5";
@@ -37,6 +39,15 @@ struct W {
     images: Vec<ImageDef>,
     /// Whether any wipeout was written (its class and settings follow).
     wipeouts: bool,
+    /// Underlay definitions: one per file and page, with the entities
+    /// that use it.
+    underlays: Vec<UnderlayDef>,
+    /// Viewports written so far (each takes the next id), and layer
+    /// handles by upper-case name for their frozen-layer lists.
+    viewports: i64,
+    layer_handles: std::collections::HashMap<String, String>,
+    /// Entities go in a layout (paper space, group 67).
+    paper: bool,
     /// Linetype group 6 and scale 48 of the entity being written.
     lt: Option<String>,
     ltscale: f64,
@@ -49,6 +60,14 @@ struct ImageDef {
     size: [f64; 2],
     /// (reactor handle, image entity handle)
     reactors: Vec<(String, String)>,
+}
+
+struct UnderlayDef {
+    kind: crate::underlay::Kind,
+    path: String,
+    page: String,
+    handle: String,
+    users: Vec<String>,
 }
 
 impl W {
@@ -70,6 +89,9 @@ fn head(o: &mut Out, w: &mut W, kind: &str, owner: &str, layer: &str, color: Ent
     o.g(5, &h);
     o.g(330, owner);
     o.g(100, "AcDbEntity");
+    if w.paper {
+        o.g(67, 1);
+    }
     o.g(8, layer);
     match color {
         EntColor::ByLayer => {}
@@ -313,7 +335,8 @@ fn all_blocks(doc: &Document) -> Vec<std::sync::Arc<crate::doc::Block>> {
     for b in &doc.blocks {
         visit(b, &mut out);
     }
-    for e in &doc.entities {
+    // Every space: model and the sheets, wherever each is kept now.
+    for e in doc.all_entities() {
         if let Geom::Insert(i) = &e.geom {
             visit(&i.block, &mut out);
         }
@@ -621,6 +644,49 @@ fn raster_objects(w: &mut W, doc: &Document) -> (String, String, String) {
             }
         }
     }
+    for kind in [crate::underlay::Kind::Pdf, crate::underlay::Kind::Dwf, crate::underlay::Kind::Dgn] {
+        let defs: Vec<&UnderlayDef> = w.underlays.iter().filter(|d| d.kind == kind).collect();
+        if defs.is_empty() {
+            continue;
+        }
+        class(&mut classes, kind.entity(), kind.reference_class(), "ObjectDBX Classes", 4095, true);
+        class(&mut classes, kind.definition(), kind.definition_class(), "ObjectDBX Classes", 1153, false);
+        let dict = format!("{:X}", w.next);
+        w.next += 1;
+        root.g(3, kind.dictionary());
+        root.g(350, &dict);
+        objs.g(0, "DICTIONARY");
+        objs.g(5, &dict);
+        objs.g(330, "A");
+        objs.g(100, "AcDbDictionary");
+        objs.g(281, 1);
+        let mut used = std::collections::HashSet::new();
+        for d in &defs {
+            let stem = std::path::Path::new(&d.path.replace('\\', "/")).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| kind.label().into());
+            let mut name = format!("{stem} - {}", d.page);
+            let mut k = 1;
+            while !used.insert(name.to_uppercase()) {
+                k += 1;
+                name = format!("{stem} - {} ({k})", d.page);
+            }
+            objs.g(3, name);
+            objs.g(350, &d.handle);
+        }
+        for d in &defs {
+            objs.g(0, kind.definition());
+            objs.g(5, &d.handle);
+            objs.g(102, "{ACAD_REACTORS");
+            objs.g(330, &dict);
+            for u in &d.users {
+                objs.g(330, u);
+            }
+            objs.g(102, "}");
+            objs.g(330, &dict);
+            objs.g(100, "AcDbUnderlayDefinition");
+            objs.g(1, &d.path);
+            objs.g(2, &d.page);
+        }
+    }
     if w.wipeouts {
         class(&mut classes, "WIPEOUT", "AcDbWipeout", "WipeOut|AutoCAD Express Tool|expresstools@autodesk.com", 127, true);
         class(&mut classes, "WIPEOUTVARIABLES", "AcDbWipeoutVariables", "WipeOut|AutoCAD Express Tool|expresstools@autodesk.com", 0, false);
@@ -656,6 +722,67 @@ fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entit
             o.p(10, *a);
             o.p(11, *b);
         }
+        Geom::Image(img) if let Some(u) = &img.underlay => {
+            let def = match w.underlays.iter().position(|d| d.kind == u.kind && d.path == u.path && d.page == u.page) {
+                Some(k) => k,
+                None => {
+                    let handle = w.handle();
+                    w.underlays.push(UnderlayDef { kind: u.kind, path: u.path.clone(), page: u.page.clone(), handle, users: Vec::new() });
+                    w.underlays.len() - 1
+                }
+            };
+            let h = head(o, w, u.kind.entity(), ms, layer, c);
+            w.underlays[def].users.push(h);
+            o.g(100, "AcDbUnderlayReference");
+            o.g(340, &w.underlays[def].handle);
+            // The page at scale 1 in millimetres, as the file says it is.
+            let mm = [u.page_points[0] / 72.0 * 25.4, u.page_points[1] / 72.0 * 25.4];
+            let (du, dv) = (img.u.normalize_or(DVec3::X), img.v.normalize_or(DVec3::Y));
+            let normal = du.cross(dv).normalize_or(DVec3::Z);
+            let (ax, ay) = ocs_axes(normal);
+            o.p(10, img.pos);
+            o.f(41, img.u.length() * img.size[0] / mm[0].max(1e-12));
+            o.f(42, img.v.length() * img.size[1] / mm[1].max(1e-12));
+            o.f(43, 1.0);
+            o.f(50, du.dot(ay).atan2(du.dot(ax)).to_degrees());
+            o.p(210, normal);
+            o.g(280, if img.clip.is_some() { u.flags | 1 } else { u.flags & !1 });
+            o.g(281, u.contrast);
+            o.g(282, u.fade);
+            if let Some(c) = &img.clip {
+                o.g(91, c.len());
+                for p in c {
+                    o.f(11, (p.x + 0.5) / img.size[0] * mm[0]);
+                    o.f(21, mm[1] - (p.y + 0.5) / img.size[1] * mm[1]);
+                }
+            }
+        }
+        Geom::Image(img) if let Some(ole) = &img.ole => {
+            // Back as the OLE object it was, its frame where the picture
+            // now lies (OLE frames are upright boxes).
+            let (lo, hi) = img.outline().iter().fold((DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+            let z = img.pos.z;
+            let corners = [DVec3::new(lo.x, hi.y, z), DVec3::new(hi.x, hi.y, z), DVec3::new(hi.x, lo.y, z), DVec3::new(lo.x, lo.y, z)];
+            let data = ole.with_corners(corners);
+            use std::fmt::Write as _;
+            head(o, w, "OLE2FRAME", ms, layer, c);
+            o.g(100, "AcDbOle2Frame");
+            o.g(70, ole.version);
+            o.g(3, &ole.class);
+            o.p(10, corners[0]);
+            o.p(11, corners[2]);
+            o.g(71, ole.kind);
+            o.g(72, ole.tilemode);
+            o.g(90, data.len());
+            for chunk in data.chunks(127) {
+                let mut hex = String::with_capacity(chunk.len() * 2);
+                for b in chunk {
+                    let _ = write!(hex, "{b:02X}");
+                }
+                o.g(310, hex);
+            }
+            o.g(1, "OLE");
+        }
         Geom::Image(img) => {
             let def = match w.images.iter().position(|d| d.path == img.path) {
                 Some(k) => k,
@@ -680,6 +807,59 @@ fn entity(o: &mut Out, w: &mut W, blocks: &mut Blocks, doc: &Document, e: &Entit
             let (dx, dy) = ((hi.x - lo.x).max(1e-9), (hi.y - lo.y).max(1e-9));
             let clip: Vec<DVec2> = pts.iter().map(|p| DVec2::new((p.x - lo.x) / dx - 0.5, 0.5 - (p.y - lo.y) / dy)).collect();
             raster_body(o, DVec3::new(lo.x, lo.y, pts.first().map_or(0.0, |p| p.z)), DVec3::X * dx, DVec3::Y * dy, [1.0, 1.0], "0", "0", Some(&clip));
+        }
+        Geom::Viewport(v) => {
+            // A clip outline goes first, as the polyline the viewport names.
+            let clip = v.clip.as_ref().filter(|c| c.len() >= 3).map(|pts| {
+                let h = head(o, w, "LWPOLYLINE", ms, layer, c);
+                o.g(100, "AcDbPolyline");
+                o.g(90, pts.len());
+                o.g(70, 1);
+                if v.center.z != 0.0 {
+                    o.f(38, v.center.z);
+                }
+                for p in pts {
+                    o.f(10, p.x);
+                    o.f(20, p.y);
+                }
+                h
+            });
+            w.viewports += 1;
+            head(o, w, "VIEWPORT", ms, layer, c);
+            o.g(100, "AcDbViewport");
+            o.p(10, v.center);
+            o.f(40, v.width);
+            o.f(41, v.height);
+            o.g(68, if v.on { w.viewports + 1 } else { 0 });
+            o.g(69, w.viewports + 1);
+            o.f(12, v.view_center.x);
+            o.f(22, v.view_center.y);
+            for (code, val) in [(13, 0.0), (23, 0.0), (14, 10.0), (24, 10.0), (15, 10.0), (25, 10.0)] {
+                o.f(code, val);
+            }
+            o.p(16, v.dir);
+            o.p(17, v.target);
+            for (code, val) in [(42, 50.0), (43, 0.0), (44, 0.0)] {
+                o.f(code, val);
+            }
+            o.f(45, v.view_height);
+            for (code, val) in [(50, 0.0), (51, v.twist.to_degrees())] {
+                o.f(code, val);
+            }
+            o.g(72, 1000);
+            for name in &v.frozen {
+                if let Some(h) = w.layer_handles.get(&name.to_uppercase()) {
+                    o.g(331, h);
+                }
+            }
+            o.g(90, if clip.is_some() { 32864 | 0x10000 } else { 32864 });
+            if let Some(h) = &clip {
+                o.g(340, h);
+            }
+            o.g(1, "");
+            o.g(281, 0);
+            o.g(71, 1);
+            o.g(74, 0);
         }
         Geom::XLine { base, dir, ray } => {
             let kind = if *ray { "RAY" } else { "XLINE" };
@@ -847,7 +1027,7 @@ pub fn write(doc: &Document) -> Vec<u8> {
     // Dynamic blocks' states, frozen into blocks of their own.
     let baked = crate::block::bake_states(doc);
     let doc = baked.as_ref().unwrap_or(doc);
-    let mut w = W { next: FIRST_HANDLE, lt: None, ltscale: 1.0, images: Vec::new(), wipeouts: false };
+    let mut w = W { next: FIRST_HANDLE, lt: None, ltscale: 1.0, images: Vec::new(), wipeouts: false, underlays: Vec::new(), viewports: 0, layer_handles: std::collections::HashMap::new(), paper: false };
 
     // Layers; layer 0 must exist.
     let mut layers = Out(String::new());
@@ -863,6 +1043,7 @@ pub fn write(doc: &Document) -> Vec<u8> {
         layers.g(390, PLOT_STYLE);
     }
     for l in &doc.layers {
+        w.layer_handles.insert(l.name.to_uppercase(), format!("{:X}", w.next));
         record(&mut layers, &mut w, "LAYER", LAYER_TABLE, "AcDbLayerTableRecord");
         layers.g(2, &l.name);
         layers.g(70, 0);
@@ -953,13 +1134,72 @@ pub fn write(doc: &Document) -> Vec<u8> {
         blocks.list.push(AnonBlock { anonymous: name.starts_with('*'), name, record, body, base: b.base });
     }
     let mut ents = Out(String::new());
-    for e in &doc.entities {
+    for e in doc.model_entities() {
         entity(&mut ents, &mut w, &mut blocks, doc, e, MODEL_SPACE);
+    }
+    // Sheets: the first in the template's *Paper_Space (its entities in
+    // ENTITIES), the others each in a *Paper_SpaceN block of their own.
+    let mut order: Vec<usize> = (0..doc.layouts.len()).collect();
+    order.sort_by_key(|&k| doc.layouts[k].order);
+    let mut first_layout = "Layout1".to_string();
+    let mut sheets: Vec<Sheet> = Vec::new();
+    for (n, &k) in order.iter().enumerate() {
+        let l = &doc.layouts[k];
+        w.paper = true;
+        if n == 0 {
+            first_layout = l.name.clone();
+            for e in doc.layout_entities(k) {
+                entity(&mut ents, &mut w, &mut blocks, doc, e, PAPER_SPACE);
+            }
+        } else {
+            let (record, handle) = (w.handle(), w.handle());
+            let mut body = Out(String::new());
+            for e in doc.layout_entities(k) {
+                entity(&mut body, &mut w, &mut blocks, doc, e, &record);
+            }
+            sheets.push((l.name.clone(), n as i64 + 1, record, handle, body, l.limits));
+        }
+        w.paper = false;
     }
     let blocks = blocks.list;
 
     let mut records = Out(String::new());
     let mut block_sec = Out(String::new());
+    let mut layout_dict = Out(String::new());
+    let mut layout_objs = Out(String::new());
+    for (k, (name, order, record, handle, body, limits)) in sheets.iter().enumerate() {
+        let bname = format!("*Paper_Space{k}");
+        records.g(0, "BLOCK_RECORD");
+        records.g(5, record);
+        records.g(330, BLOCK_TABLE);
+        records.g(100, "AcDbSymbolTableRecord");
+        records.g(100, "AcDbBlockTableRecord");
+        records.g(2, &bname);
+        records.g(340, handle);
+        block_sec.g(0, "BLOCK");
+        block_sec.g(5, w.handle());
+        block_sec.g(330, record);
+        block_sec.g(100, "AcDbEntity");
+        block_sec.g(67, 1);
+        block_sec.g(8, "0");
+        block_sec.g(100, "AcDbBlockBegin");
+        block_sec.g(2, &bname);
+        block_sec.g(70, 0);
+        block_sec.p(10, DVec3::ZERO);
+        block_sec.g(3, &bname);
+        block_sec.g(1, "");
+        block_sec.0.push_str(&body.0);
+        block_sec.g(0, "ENDBLK");
+        block_sec.g(5, w.handle());
+        block_sec.g(330, record);
+        block_sec.g(100, "AcDbEntity");
+        block_sec.g(67, 1);
+        block_sec.g(8, "0");
+        block_sec.g(100, "AcDbBlockEnd");
+        layout_dict.g(3, name);
+        layout_dict.g(350, handle);
+        layout_object(&mut layout_objs, handle, name, *order, record, *limits);
+    }
     for b in &blocks {
         records.g(0, "BLOCK_RECORD");
         records.g(5, &b.record);
@@ -1008,7 +1248,9 @@ pub fn write(doc: &Document) -> Vec<u8> {
     let out = TEMPLATE
         .replace("{{CLASSES}}", &classes)
         .replace("{{ROOT_DICT}}", &root_dict)
-        .replace("{{OBJECTS}}", &objects)
+        .replace("{{OBJECTS}}", &(objects + &layout_objs.0))
+        .replace("{{LAYOUT1}}", &first_layout)
+        .replace("{{LAYOUT_DICT}}", &layout_dict.0)
         .replace("{{EXTMIN}}", &point(lo))
         .replace("{{EXTMAX}}", &point(hi))
         .replace("{{TEXTSIZE}}", &{
@@ -1034,12 +1276,54 @@ pub fn write(doc: &Document) -> Vec<u8> {
         .replace("{{T_APPID}}", &appids.0)
         .replace("{{N_DIMSTYLE}}", "1")
         .replace("{{T_DIMSTYLE}}", &dimstyle.0)
-        .replace("{{N_BLOCK_RECORD}}", &(2 + blocks.len()).to_string())
+        .replace("{{N_BLOCK_RECORD}}", &(2 + blocks.len() + sheets.len()).to_string())
         .replace("{{T_BLOCK_RECORD}}", &records.0)
         .replace("{{BLOCKS}}", &block_sec.0)
         .replace("{{ENTITIES}}", &ents.0);
     debug_assert!(!out.contains("{{"), "template mark left unfilled");
     encode_cp949(&out)
+}
+
+/// A sheet after the first: name, tab order, block record and layout
+/// handles, its entities, its limits.
+type Sheet = (String, i64, String, String, Out, Option<(DVec2, DVec2)>);
+
+/// A sheet's LAYOUT object, set up as the template's own (A3 landscape).
+fn layout_object(o: &mut Out, handle: &str, name: &str, order: i64, record: &str, limits: Option<(DVec2, DVec2)>) {
+    let (lo, hi) = limits.unwrap_or((DVec2::ZERO, DVec2::new(420.0, 297.0)));
+    o.g(0, "LAYOUT");
+    o.g(5, handle);
+    o.g(330, "D");
+    o.g(100, "AcDbPlotSettings");
+    o.g(1, "");
+    o.g(4, "A3");
+    o.g(6, "");
+    for (code, v) in [(40, 7.5), (41, 20.0), (42, 7.5), (43, 20.0), (44, 420.0), (45, 297.0), (46, 0.0), (47, 0.0), (48, 0.0), (49, 0.0), (140, 0.0), (141, 0.0), (142, 1.0), (143, 1.0)] {
+        o.f(code, v);
+    }
+    for (code, v) in [(70, 0), (72, 1), (73, 0), (74, 5)] {
+        o.g(code, v);
+    }
+    o.g(7, "");
+    for (code, v) in [(75, 16), (76, 0), (77, 2), (78, 300)] {
+        o.g(code, v);
+    }
+    for (code, v) in [(147, 1.0), (148, 0.0), (149, 0.0)] {
+        o.f(code, v);
+    }
+    o.g(100, "AcDbLayout");
+    o.g(1, name);
+    o.g(70, 1);
+    o.g(71, order);
+    o.f(10, lo.x);
+    o.f(20, lo.y);
+    o.f(11, hi.x);
+    o.f(21, hi.y);
+    for (code, v) in [(12, 0.0), (22, 0.0), (32, 0.0), (14, 1e20), (24, 1e20), (34, 1e20), (15, -1e20), (25, -1e20), (35, -1e20), (146, 0.0), (13, 0.0), (23, 0.0), (33, 0.0), (16, 1.0), (26, 0.0), (36, 0.0), (17, 0.0), (27, 1.0), (37, 0.0)] {
+        o.f(code, v);
+    }
+    o.g(76, 1);
+    o.g(330, record);
 }
 
 /// Start of a symbol table record.
@@ -1070,6 +1354,61 @@ mod tests {
                 assert!(p.distance(*q) < 1e-6, "{} {p} vs {q}", a.kind_name());
             }
         }
+    }
+
+    #[test]
+    fn keeps_sheets_and_their_viewports() {
+        let mut doc = Document::default();
+        let hidden = doc.layer_index("치수");
+        doc.entities.push(ent(0, Geom::Line(DVec3::ZERO, DVec3::new(100.0, 0.0, 0.0))));
+        doc.entities.push(ent(hidden, Geom::Circle { center: DVec3::new(50.0, 0.0, 0.0), radius: 5.0, normal: DVec3::Z }));
+        let vp = |frozen: Vec<String>| crate::doc::Viewport {
+            center: DVec3::new(150.0, 100.0, 0.0),
+            width: 200.0,
+            height: 100.0,
+            target: DVec3::ZERO,
+            dir: DVec3::Z,
+            view_center: glam::DVec2::new(50.0, 0.0),
+            view_height: 50.0,
+            twist: 0.0,
+            on: true,
+            frozen,
+            clip: None,
+        };
+        let sheet = |name: &str, order, frozen| crate::doc::Layout {
+            name: name.into(),
+            order,
+            entities: vec![ent(0, Geom::Line(DVec3::ZERO, DVec3::new(420.0, 0.0, 0.0))), ent(0, Geom::Viewport(Box::new(vp(frozen))))],
+            limits: None,
+        };
+        doc.layouts = vec![sheet("평면도", 1, vec![]), sheet("단면도", 2, vec!["치수".into()])];
+        // The second sheet's window is a triangle.
+        let tri = vec![glam::DVec2::new(50.0, 50.0), glam::DVec2::new(250.0, 50.0), glam::DVec2::new(150.0, 150.0)];
+        if let Geom::Viewport(v) = &mut doc.layouts[1].entities[1].geom {
+            v.clip = Some(tri.clone());
+        }
+        // Saved while a sheet is shown: the model still goes to model space.
+        doc.set_space(Some(1));
+        let (mut back, report) = crate::dxf::load(&write(&doc)).unwrap();
+        assert!(report.unsupported.is_empty(), "{:?}", report.unsupported);
+        assert_eq!(back.entities.len(), 2, "model only");
+        let names: Vec<&str> = back.layouts.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["평면도", "단면도"]);
+        for (k, l) in back.layouts.iter().enumerate() {
+            assert_eq!(l.entities.len(), 2, "{}", l.name);
+            let Geom::Viewport(v) = &l.entities[1].geom else { panic!("{:?}", l.entities[1].geom) };
+            assert!((v.view_height - 50.0).abs() < 1e-9 && v.view_center.x == 50.0);
+            assert_eq!(v.frozen, if k == 0 { vec![] } else { vec!["치수".to_string()] });
+            assert_eq!(v.clip, if k == 0 { None } else { Some(tri.clone()) }, "the outline is the viewport's, not an entity of its own");
+            // The model's (50, 0) lands on the window's centre, at scale 2.
+            let p = v.model_to_sheet().transform_point3(DVec3::new(60.0, 0.0, 0.0));
+            assert!((p.x - 170.0).abs() < 1e-9 && (p.y - 100.0).abs() < 1e-9, "{p}");
+        }
+        back.set_space(Some(0));
+        assert_eq!(back.entities.len(), 2);
+        assert_eq!(back.model_entities().len(), 2);
+        back.set_space(None);
+        assert!(matches!(back.entities[0].geom, Geom::Line(..)) && back.layouts[0].entities.len() == 2);
     }
 
     #[test]
@@ -1278,7 +1617,7 @@ mod tests {
     #[test]
     fn keeps_images_and_wipeouts() {
         let mut doc = Document::default();
-        let img = |pos: DVec3, clip: Option<Vec<DVec2>>| crate::doc::Image { path: r"C:\도면\사진 1.png".into(), pos, u: DVec3::new(0.5, 0.0, 0.0), v: DVec3::new(0.0, 0.5, 0.0), size: [200.0, 100.0], clip };
+        let img = |pos: DVec3, clip: Option<Vec<DVec2>>| crate::doc::Image { path: r"C:\도면\사진 1.png".into(), pos, u: DVec3::new(0.5, 0.0, 0.0), v: DVec3::new(0.0, 0.5, 0.0), size: [200.0, 100.0], clip, ole: None, underlay: None };
         doc.entities.push(ent(0, Geom::Line(DVec3::ZERO, DVec3::new(100.0, 0.0, 0.0))));
         doc.entities.push(ent(0, Geom::Wipeout(vec![DVec3::new(10.0, 10.0, 0.0), DVec3::new(60.0, 10.0, 0.0), DVec3::new(35.0, 70.0, 0.0)])));
         doc.entities.push(ent(0, Geom::Image(Box::new(img(DVec3::new(120.0, 0.0, 0.0), None)))));

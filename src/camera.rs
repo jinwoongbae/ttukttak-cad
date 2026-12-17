@@ -121,7 +121,11 @@ impl Camera {
     pub fn zoom_at(&mut self, factor: f64, cursor_ndc: DVec2, aspect: f64) {
         let half_h = self.view_height * 0.5;
         let offset = self.right() * cursor_ndc.x * half_h * aspect + self.up() * cursor_ndc.y * half_h;
-        self.view_height = (self.view_height * factor).clamp(1e-6, 1e12);
+        // At the zoom limits the step is cut short: move the target only as
+        // far as the zoom really went, or zooming back would not return.
+        let new_height = (self.view_height * factor).clamp(1e-6, 1e12);
+        let factor = new_height / self.view_height;
+        self.view_height = new_height;
         self.target += offset * (1.0 - factor);
     }
 
@@ -217,5 +221,27 @@ mod tests {
             let u = m.project_point3(c.target + c.up());
             assert!(u.y > 0.0);
         }
+    }
+
+    #[test]
+    fn zooming_out_past_the_limit_and_back_returns() {
+        let mut c = Camera::default();
+        c.target = DVec3::new(14090.0, -1345.0, 0.0);
+        c.view_height = 605.0;
+        let start = c.clone();
+        let cursor = DVec2::new(0.3, 0.2);
+        // Far more wheel steps out than the zoom limit allows.
+        for _ in 0..150 {
+            c.zoom_at(1.35, cursor, 1.6);
+        }
+        assert_eq!(c.view_height, 1e12);
+        for _ in 0..150 {
+            c.zoom_at(1.0 / 1.35, cursor, 1.6);
+            if c.view_height <= start.view_height {
+                break;
+            }
+        }
+        assert!((c.view_height / start.view_height - 1.0).abs() < 0.4, "{}", c.view_height);
+        assert!(c.target.truncate().distance(start.target.truncate()) < c.view_height, "{:?}", c.target);
     }
 }

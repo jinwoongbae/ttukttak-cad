@@ -191,7 +191,7 @@ pub fn replace(doc: &mut Document, old: &Arc<Block>, new: Arc<Block>, sync: bool
     for b in &mut doc.blocks {
         *b = swap(b, &mut done, &keep_in_place);
     }
-    for e in &mut doc.entities {
+    for e in doc.all_entities_mut() {
         if let Geom::Insert(i) = &mut e.geom {
             let was = Arc::as_ptr(&i.block);
             keep_in_place(i);
@@ -263,7 +263,7 @@ pub fn bake_states(doc: &Document) -> Option<Document> {
     fn any(b: &Block, depth: u32) -> bool {
         b.vis.is_some() || (depth < MAX_DEPTH && b.ents.iter().any(|e| matches!(&e.geom, Geom::Insert(i) if any(&i.block, depth + 1))))
     }
-    if !doc.entities.iter().any(|e| matches!(&e.geom, Geom::Insert(i) if any(&i.block, 0))) && !doc.blocks.iter().any(|b| any(b, 0)) {
+    if !doc.all_entities().any(|e| matches!(&e.geom, Geom::Insert(i) if any(&i.block, 0))) && !doc.blocks.iter().any(|b| any(b, 0)) {
         return None;
     }
     type Done = HashMap<(*const Block, Option<usize>), Arc<Block>>;
@@ -301,7 +301,7 @@ pub fn bake_states(doc: &Document) -> Option<Document> {
     }
     let mut done = Done::new();
     let mut out = doc.clone();
-    for e in &mut out.entities {
+    for e in out.all_entities_mut() {
         if let Geom::Insert(i) = &mut e.geom {
             insert(i, &mut done, 0);
         }

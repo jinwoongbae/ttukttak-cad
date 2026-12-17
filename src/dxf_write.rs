@@ -143,7 +143,7 @@ pub fn write_r12(doc: &Document) -> Vec<u8> {
     o.g(2, "ENTITIES");
     // R12 copies here are for old programs: inserts go in opened up.
     // Solids go in as their faces: R12 has no solids.
-    let flat: Vec<crate::doc::Entity> = flatten_inserts(&doc.entities)
+    let flat: Vec<crate::doc::Entity> = flatten_inserts(doc.model_entities())
         .into_iter()
         .map(|mut e| {
             if let Geom::Solid(s) = &e.geom {
@@ -168,7 +168,7 @@ pub fn write_r12(doc: &Document) -> Vec<u8> {
             }
         };
         match &e.geom {
-            Geom::Insert(_) | Geom::Solid(_) => {}
+            Geom::Insert(_) | Geom::Solid(_) | Geom::Viewport(_) => {}
             Geom::Point(p) => {
                 head(&mut o, "POINT");
                 o.p(10, *p);

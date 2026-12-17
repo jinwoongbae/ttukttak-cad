@@ -94,6 +94,10 @@ pub struct App {
     s: Session,
     report: LoadReport,
     camera: Camera,
+    /// Each space's view, kept while another is shown, and the space the
+    /// current view belongs to.
+    space_cams: std::collections::HashMap<Option<usize>, Camera>,
+    cam_space: Option<usize>,
     anim: Option<(Camera, Camera, f64)>,
     viewport: Option<Viewport>,
     texture: Option<egui::TextureId>,
@@ -114,6 +118,8 @@ pub struct App {
     close_confirmed: bool,
     show_help: bool,
     renaming: Option<(usize, String)>,
+    /// A sheet tab being renamed.
+    renaming_layout: Option<(usize, String)>,
     title: String,
     /// Development aid: a fixed cursor position (fractions of the
     /// viewport) used when the real pointer is elsewhere.
@@ -137,6 +143,9 @@ impl App {
                 if let Some(rest) = line.strip_prefix("#select ") {
                     let items: Vec<usize> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
                     self.s.select(items, false);
+                } else if let Some(k) = line.strip_prefix("#sheet ").and_then(|k| k.trim().parse::<usize>().ok()) {
+                    // `#sheet N`: show the N-th layout (from 1).
+                    self.s.set_space(Some(k.saturating_sub(1)));
                 } else if line.starts_with('#') {
                     continue;
                 } else {
@@ -154,6 +163,8 @@ impl App {
             s: Session::default(),
             report: LoadReport::default(),
             camera: Camera { view_height: 400.0, ..Camera::default() },
+            space_cams: std::collections::HashMap::new(),
+            cam_space: None,
             anim: None,
             viewport: None,
             texture: None,
@@ -174,6 +185,7 @@ impl App {
             close_confirmed: false,
             show_help: false,
             renaming: None,
+            renaming_layout: None,
             title: String::new(),
             demo_cursor: None,
             outer_camera: None,
@@ -196,11 +208,12 @@ impl App {
         match result {
             Ok((doc, report)) => {
                 let n = doc.entities.len();
+                self.space_cams.clear();
+                self.cam_space = None;
                 self.s.set_document(doc, Some(path.to_path_buf()));
                 self.s.info(format!("열림: {} (객체 {n}개, {})", path.display(), report.encoding));
-                if !report.unsupported.is_empty() {
-                    let list: Vec<String> = report.unsupported.iter().map(|(k, n)| format!("{k} {n}개")).collect();
-                    self.s.error(format!("아직 지원하지 않아 표시하지 못한 객체: {}", list.join(", ")));
+                for (problem, m) in report.messages() {
+                    if problem { self.s.error(m) } else { self.s.info(m) }
                 }
                 self.report = report;
                 self.camera.set_view(StdView::Top);
@@ -221,6 +234,8 @@ impl App {
     fn do_pending(&mut self, what: Pending) {
         match what {
             Pending::New => {
+                self.space_cams.clear();
+                self.cam_space = None;
                 self.s.set_document(Document::default(), None);
                 self.report = LoadReport::default();
                 self.camera = Camera { view_height: 400.0, ..Camera::default() };
@@ -555,7 +570,7 @@ impl App {
         ui.add_space(2.0);
         ui.separator();
         let mut counts = vec![0usize; self.s.doc.layers.len()];
-        for e in &self.s.doc.entities {
+        for e in self.s.doc.all_entities() {
             if let Some(c) = counts.get_mut(e.layer) {
                 *c += 1;
             }
@@ -874,8 +889,25 @@ impl App {
                 num(ui, "Z", &mut p.z, &mut changed);
             }
             Geom::Image(img) => {
-                ro(ui, "파일", img.path.clone());
-                ro(ui, "픽셀", format!("{} × {}", img.size[0], img.size[1]));
+                match (&img.ole, &img.underlay) {
+                    (_, Some(u)) => {
+                        ro(ui, "종류", format!("{} 언더레이", u.kind.label()));
+                        ro(ui, "파일", u.path.clone());
+                        ro(ui, "페이지", u.page.clone());
+                    }
+                    (Some(o), _) => {
+                        ro(ui, "종류", format!("OLE 개체 ({})", o.class));
+                        if o.picture.is_some() {
+                            ro(ui, "픽셀", format!("{} × {}", img.size[0], img.size[1]));
+                        } else {
+                            ro(ui, "그림", "표시할 수 없는 형식".to_string());
+                        }
+                    }
+                    (None, None) => {
+                        ro(ui, "파일", img.path.clone());
+                        ro(ui, "픽셀", format!("{} × {}", img.size[0], img.size[1]));
+                    }
+                }
                 num(ui, "위치 X", &mut img.pos.x, &mut changed);
                 num(ui, "위치 Y", &mut img.pos.y, &mut changed);
                 num(ui, "위치 Z", &mut img.pos.z, &mut changed);
@@ -1000,6 +1032,16 @@ impl App {
             }
             Geom::Mesh(f) => {
                 ro(ui, "면 수", f.len().to_string());
+            }
+            Geom::Viewport(v) => {
+                let scale = v.height / v.view_height.max(1e-12);
+                ro(ui, "축척", if scale >= 1.0 { format!("{}:1", fmt(scale)) } else { format!("1:{}", fmt(1.0 / scale)) });
+                ro(ui, "크기", format!("{} × {}", fmt(v.width), fmt(v.height)));
+                num(ui, "중심 X", &mut v.center.x, &mut changed);
+                num(ui, "중심 Y", &mut v.center.y, &mut changed);
+                if !v.frozen.is_empty() {
+                    ro(ui, "숨긴 레이어", v.frozen.join(", "));
+                }
             }
             Geom::Solid(s) => {
                 if s.kind == crate::doc::SolidKind::Region {
@@ -1250,11 +1292,102 @@ impl App {
             let l = &self.s.doc.layers[self.s.doc.current_layer];
             swatch(ui, l.color);
             ui.label(egui::RichText::new(&l.name).color(theme::TEXT));
+            // Model space and the drawing's sheets.
+            ui.separator();
+            let mut to = None;
+            let (mut rename, mut delete) = (None, None);
+            let space = self.s.doc.space;
+            if ui.selectable_label(space.is_none(), "모형").on_hover_text("모형 공간").clicked() {
+                to = Some(None);
+            }
+            for (k, l) in self.s.doc.layouts.iter().enumerate() {
+                if let Some((j, text)) = &mut self.renaming_layout
+                    && *j == k
+                {
+                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(80.0));
+                    r.request_focus();
+                    if r.lost_focus() {
+                        rename = Some((k, text.clone()));
+                    }
+                    continue;
+                }
+                let r = ui.selectable_label(space == Some(k), &l.name).on_hover_text("배치 (도면 공간) · 두 번 클릭해 이름 바꾸기, 오른쪽 클릭으로 메뉴");
+                if r.clicked() {
+                    to = Some(Some(k));
+                }
+                if r.double_clicked() {
+                    self.renaming_layout = Some((k, l.name.clone()));
+                }
+                r.context_menu(|ui| {
+                    if ui.button("이름 바꾸기").clicked() {
+                        self.renaming_layout = Some((k, l.name.clone()));
+                        ui.close();
+                    }
+                    if ui.button("배치 지우기").clicked() {
+                        delete = Some(k);
+                        ui.close();
+                    }
+                });
+            }
+            if ui.small_button("+").on_hover_text("새 배치").clicked() {
+                let k = self.s.add_layout();
+                to = Some(Some(k));
+            }
+            if space.is_some() && ui.small_button("뷰포트").on_hover_text("뷰포트 만들기 (MVIEW): 두 구석점을 지정하면 모형 전체가 들어갑니다").clicked() {
+                self.s.start("MVIEW");
+            }
+            if let Some((k, name)) = rename {
+                self.renaming_layout = None;
+                self.s.rename_layout(k, &name);
+            }
+            if let Some(k) = delete {
+                self.s.delete_layout(k);
+                // The views kept by sheet index shift with it.
+                self.follow_space();
+                self.space_cams.retain(|s, _| s.is_none());
+            }
+            if let Some(to) = to {
+                self.switch_space(to);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let proj = if self.camera.projection == Projection::Perspective { "원근" } else { "평행" };
                 ui.label(egui::RichText::new(format!("{proj} · 객체 {}", self.s.doc.entities.len())).color(theme::TEXT_DIM));
             });
         });
+    }
+
+    /// Shows model space or a sheet, each with the view it had.
+    fn switch_space(&mut self, to: Option<usize>) {
+        if to == self.s.doc.space {
+            return;
+        }
+        if self.s.block_edit.is_some() {
+            self.s.error("블록 편집 중에는 배치를 바꿀 수 없습니다");
+            return;
+        }
+        self.s.set_space(to);
+        self.follow_space();
+    }
+
+    /// The view of the space shown, when that changed (tabs, undo, a
+    /// deleted sheet).
+    fn follow_space(&mut self) {
+        let to = self.s.doc.space;
+        if to == self.cam_space {
+            return;
+        }
+        self.space_cams.insert(self.cam_space, self.camera.clone());
+        self.cam_space = to;
+        self.anim = None;
+        match self.space_cams.get(&to) {
+            Some(c) => self.camera = c.clone(),
+            None => {
+                // A sheet is flat: seen from above.
+                self.camera.set_view(crate::camera::StdView::Top);
+                self.camera.projection = Projection::Ortho;
+                self.fit_pending = true;
+            }
+        }
     }
 
     // --- viewport ----------------------------------------------------------------
@@ -1289,7 +1422,7 @@ impl App {
         let vp = self.viewport.get_or_insert_with(|| Viewport::new(&rs.device));
         let key = (self.s.version, self.s.sel_version, ppp);
         if self.uploaded != key {
-            vp.upload(&rs.device, &rs.queue, &self.s.doc, &self.s.cache, &self.s.sel, ppp);
+            vp.upload(&rs.device, &rs.queue, &self.s.doc, &self.s.cache, self.s.model_cache.as_ref(), &self.s.sel, ppp);
             self.uploaded = key;
         }
 
@@ -1850,6 +1983,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
+        self.follow_space();
         // Entering the block editor shows the whole block; leaving it
         // returns to the view of the drawing.
         match (self.s.block_edit.is_some(), self.outer_camera.is_some()) {

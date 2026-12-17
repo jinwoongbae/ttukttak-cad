@@ -29,7 +29,8 @@ pub enum Cover {
     /// Background colour.
     Wipe(Vec<[DVec3; 3]>),
     /// A picture from a file, as triangles with texture coordinates.
-    Picture { path: String, tris: Vec<[(DVec3, [f32; 2]); 3]> },
+    /// A linked file, or a picture carried in the drawing with its key.
+    Picture { path: String, embedded: Option<(u64, std::sync::Arc<image::RgbaImage>)>, tris: Vec<[(DVec3, [f32; 2]); 3]> },
 }
 
 /// The cover of a wipeout or image.
@@ -45,7 +46,7 @@ pub fn cover(g: &Geom) -> Option<Cover> {
         }
         Geom::Image(img) => {
             let tris = crate::hatch::fill(&[img.clip_pixels()]).into_iter().map(|t| t.map(|q| (img.at(q), img.uv(q)))).collect();
-            Some(Cover::Picture { path: img.path.clone(), tris })
+            Some(Cover::Picture { path: img.path.clone(), embedded: img.embedded(), tris })
         }
         _ => None,
     }
@@ -130,8 +131,14 @@ fn dashed(strips: &[Vec<DVec3>], pattern: Option<&[f64]>, scale: f64) -> (Vec<Ve
 
 impl GeomCache {
     pub fn build(doc: &Document) -> Self {
+        Self::build_for(doc, &doc.entities)
+    }
+
+    /// The cache for `ents`, drawn with `doc`'s layers and linetypes (the
+    /// model while a sheet is shown).
+    pub fn build_for(doc: &Document, ents: &[crate::doc::Entity]) -> Self {
         let mut c = GeomCache::default();
-        for e in &doc.entities {
+        for e in ents {
             let mut parts = Vec::new();
             let mut drawn: Vec<Vec<DVec3>> = Vec::new();
             let mut any_dash = false;

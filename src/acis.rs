@@ -1171,7 +1171,7 @@ pub fn sat_version(text: &str) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn volume(t: &Tess) -> f64 {
@@ -1180,7 +1180,7 @@ mod tests {
 
     /// The cone AutoCAD wrote in LibreDWG's sample Cone.dwg (r 5, h 15),
     /// moved by its transform to (10, 10, 7.5).
-    const CONE: &str = "400 27 1 0\n16 Autodesk AutoCAD 20 ASM 223.0.1.1930 OSX 24 Mon Dec  7 20:14:21 2020\n25.39999999999999858 9.999999999999999547e-07 1.000000000000000036e-10\n\
+    pub(crate) const CONE: &str = "400 27 1 0\n16 Autodesk AutoCAD 20 ASM 223.0.1.1930 OSX 24 Mon Dec  7 20:14:21 2020\n25.39999999999999858 9.999999999999999547e-07 1.000000000000000036e-10\n\
 body $-1 $1 $-1 $2 #\nlump $-1 $-1 $3 $0 #\ntransform $-1 1 0 0 0 1 0 0 0 1 10 10 7.5 1 no_rotate no_reflect no_shear #\nshell $-1 $-1 $-1 $4 $-1 $1 #\n\
 face $-1 $5 $6 $3 $-1 $7 forward single #\nface $-1 $-1 $8 $3 $-1 $9 forward single #\nloop $-1 $-1 $10 $4 #\n\
 cone-surface $-1 0 0 0 0 0 1 2.5 0 0 1 I I -0.3162277660168379412 0.948683298050513768 2.5 forward I I I I #\nloop $-1 $-1 $11 $5 #\n\

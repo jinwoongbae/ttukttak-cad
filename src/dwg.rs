@@ -81,19 +81,37 @@ fn load_file(path: &Path) -> Result<(Document, LoadReport), String> {
         let mut extra = crate::dxf::Extra::default();
         let dynamic = contains(&bytes, b"BLOCKVISIBILITYPARAMETER");
         let solids = contains(&bytes, b"\n3DSOLID") || contains(&bytes, b"\nREGION") || contains(&bytes, b"\nBODY");
-        if (dynamic || solids)
-            && let Some(r) = reader()
-            && run(&r, &["-O", "json", "-o", "dump.json", "in.dwg"], &dir).is_ok()
-            && let Ok(json) = std::fs::read(dir.join("dump.json"))
-        {
-            if dynamic {
-                extra.vis = visibility_from_json(&json);
-            }
-            if solids {
-                extra.acis = acis_from_json(&json);
+        let dump = || {
+            let r = reader()?;
+            run(&r, &["-O", "json", "-o", "dump.json", "in.dwg"], &dir).ok()?;
+            std::fs::read(dir.join("dump.json")).ok()
+        };
+        let fill = |extra: &mut crate::dxf::Extra, json: &[u8]| {
+            extra.vis = visibility_from_json(json);
+            extra.acis = acis_from_json(json);
+            extra.previews = previews_from_json(json);
+        };
+        let mut json = None;
+        if dynamic || solids {
+            json = dump();
+            if let Some(j) = &json {
+                fill(&mut extra, j);
             }
         }
-        crate::dxf::load_with(&bytes, extra)
+        let first = crate::dxf::load_with(&bytes, extra)?;
+        // Something left undrawn: what the dump has may draw it (surfaces'
+        // ACIS data, custom objects' pictures).
+        if first.1.unsupported.is_empty() || json.is_some() {
+            return Ok(first);
+        }
+        match dump() {
+            Some(j) => {
+                let mut extra = crate::dxf::Extra::default();
+                fill(&mut extra, &j);
+                crate::dxf::load_with(&bytes, extra)
+            }
+            None => Ok(first),
+        }
     })();
     let _ = std::fs::remove_dir_all(&dir);
     let (doc, mut report) = result?;
@@ -170,7 +188,7 @@ fn visibility_from_json(json: &[u8]) -> Vec<crate::dxf::VisParam> {
 fn acis_from_json(json: &[u8]) -> HashMap<String, crate::dxf::Acis> {
     let text = String::from_utf8_lossy(json);
     let mut out = HashMap::new();
-    for kind in ["3DSOLID", "REGION", "BODY"] {
+    for kind in ["3DSOLID", "REGION", "BODY", "SURFACE", "EXTRUDEDSURFACE", "LOFTEDSURFACE", "REVOLVEDSURFACE", "SWEPTSURFACE", "PLANESURFACE", "NURBSURFACE"] {
         let key = format!("\"entity\": \"{kind}\"");
         let mut from = 0;
         while let Some(k) = text[from..].find(&key) {
@@ -194,6 +212,35 @@ fn acis_from_json(json: &[u8]) -> HashMap<String, crate::dxf::Acis> {
             };
             out.insert(format!("{h:X}"), data);
         }
+    }
+    out
+}
+
+/// The pictures the DWG keeps of its entities (proxy graphics), by
+/// handle, out of `dwgread -O json` output. Read as text: an entity's
+/// own handle is the first after its `"entity"` key.
+fn previews_from_json(json: &[u8]) -> HashMap<String, Vec<u8>> {
+    let text = String::from_utf8_lossy(json);
+    let starts: Vec<usize> = text.match_indices("\"entity\": \"").map(|(i, _)| i).collect();
+    let mut out = HashMap::new();
+    for (k, &at) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(text.len());
+        let body = &text[at..end];
+        let Some(p) = body.find("\"preview\": \"") else { continue };
+        let hex = &body[p + 12..];
+        let hex = &hex[..hex.find('"').unwrap_or(0)];
+        if hex.len() <= 16 {
+            continue;
+        }
+        let Some(h) = body.find("\"handle\": [").and_then(|i| {
+            let list = &body[i + 11..];
+            let list = &list[..list.find(']')?];
+            list.split(',').next_back()?.trim().parse::<u64>().ok()
+        }) else {
+            continue;
+        };
+        let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+        out.insert(format!("{h:X}"), bytes);
     }
     out
 }
@@ -246,6 +293,22 @@ mod tests {
         assert!(doc.layers.iter().any(|l| l.name == "벽체"));
         let inserts = doc.entities.iter().filter(|e| matches!(e.geom, Geom::Insert(_))).count();
         assert_eq!(inserts, 4);
+    }
+
+    #[test]
+    fn reads_pictures_from_the_dump() {
+        // As dwgread writes it: the entity's own handle first, an EED
+        // handle after it.
+        let json = br#"{ "OBJECTS": [
+            { "object": "LAYER", "handle": [0,1,16] },
+            { "entity": "UNKNOWN_ENT", "handle": [0,2,650], "eed": [ { "handle": [5,2,730] } ],
+              "preview_exists": 1, "preview_size": 12, "preview": "0C00000001000000AABBCCDD" },
+            { "entity": "LINE", "handle": [0,2,651], "preview_exists": 0 },
+            { "entity": "TCH_BLOCK_INSERT", "handle": [0,2,652], "preview_exists": 1, "preview": "0800000000000000" }
+        ] }"#;
+        let p = previews_from_json(json);
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["28A"]);
+        assert_eq!(p["28A"][8..], [0xAA, 0xBB, 0xCC, 0xDD]);
     }
 
     #[test]

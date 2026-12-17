@@ -28,9 +28,14 @@ pub enum ShxKind {
 pub struct ShxFont {
     pub kind: ShxKind,
     pub above: f64,
+    /// Whether the file says how tall its letters are (shape 0 of a font);
+    /// plain shape files do not, and their units are drawing units × size.
+    pub has_header: bool,
     #[allow(dead_code)]
     pub below: f64,
     shapes: HashMap<u32, Vec<u8>>,
+    /// Shape names (upper case) → numbers, for SHAPE entities.
+    names: HashMap<String, u32>,
     glyphs: Mutex<HashMap<u32, Option<Arc<ShxGlyph>>>>,
 }
 
@@ -65,6 +70,7 @@ impl ShxFont {
         };
         let start = data.iter().position(|&b| b == 0x1a)? + 1;
         let mut shapes: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut names: HashMap<String, u32> = HashMap::new();
         let (mut above, mut below) = (0.0, 0.0);
         match kind {
             ShxKind::Shapes => {
@@ -77,6 +83,9 @@ impl ShxFont {
                     idx += 4;
                     let rec = data.get(pos..pos + len)?;
                     pos += len;
+                    if let Some(n) = rec.iter().position(|&b| b == 0) {
+                        names.insert(String::from_utf8_lossy(&rec[..n]).trim().to_uppercase(), num);
+                    }
                     shapes.insert(num, strip_name(rec));
                 }
                 if let Some(info) = shapes.remove(&0) {
@@ -126,7 +135,8 @@ impl ShxFont {
                 }
             }
         }
-        let mut font = ShxFont { kind, above, below, shapes, glyphs: Mutex::new(HashMap::new()) };
+        let has_header = above > 0.0;
+        let mut font = ShxFont { kind, above, below, has_header, shapes, names, glyphs: Mutex::new(HashMap::new()) };
         if font.above <= 0.0 {
             // No metrics: measure a capital.
             font.above = font
@@ -137,6 +147,13 @@ impl ShxFont {
             font.glyphs.lock().unwrap().clear();
         }
         Some(font)
+    }
+
+    /// A shape by name, as SHAPE entities name them, or by number.
+    pub fn shape(&self, name: &str) -> Option<Arc<ShxGlyph>> {
+        let key = name.trim().to_uppercase();
+        let code = self.names.get(&key).copied().or_else(|| key.parse().ok())?;
+        self.glyph(code)
     }
 
     pub fn glyph(&self, code: u32) -> Option<Arc<ShxGlyph>> {
@@ -549,6 +566,11 @@ pub fn set_drawing_dir(dir: Option<&Path>) {
     }
 }
 
+/// The folder of the drawing being opened, as `set_drawing_dir` was told.
+pub fn drawing_dir() -> Option<PathBuf> {
+    registry().lock().unwrap().dirs.first().cloned()
+}
+
 /// Where users can drop SHX fonts so every drawing finds them.
 pub fn user_font_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("ttukttak-cad").join("fonts"))
@@ -633,6 +655,14 @@ fn fallback() -> Option<Arc<TtfFont>> {
         .map(Arc::new);
     registry().lock().unwrap().fallback = Some(f.clone());
     f
+}
+
+/// An SHX file of shapes (or a font), as a style names it.
+pub fn shx(name: &str) -> Option<Arc<ShxFont>> {
+    match load_font(name)?.as_ref() {
+        Loaded::Shx(s) => Some(s.clone()),
+        Loaded::Ttf(_) => None,
+    }
 }
 
 /// Whether a font file named by a style can be found.

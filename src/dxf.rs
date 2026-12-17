@@ -17,6 +17,31 @@ pub struct LoadReport {
     pub encoding: &'static str,
 }
 
+/// Why custom objects saved with no picture can't be shown, and what the
+/// sender can do about it.
+pub const NO_PICTURE_HINT: &str = "→ 보낸 쪽에 PROXYGRAPHICS를 1로 바꿔 다시 저장하거나, 일반 객체로 내보내 달라고 요청하세요 (EXPORTTOAUTOCAD, 天正: 图形导出).";
+
+const NO_PICTURE: [&str; 2] = [" (그림 데이터 없음)", " (그림 데이터가 비어 있음)"];
+
+impl LoadReport {
+    /// What to tell the user after opening, each line with whether it is
+    /// a problem (else advice): objects this program can't show yet, and
+    /// custom objects saved with no picture, with what to do about them.
+    pub fn messages(&self) -> Vec<(bool, String)> {
+        let (blank, other): (Vec<_>, Vec<_>) = self.unsupported.iter().partition(|(k, _)| NO_PICTURE.iter().any(|s| k.ends_with(s)));
+        let list = |v: &[(&String, &usize)]| v.iter().map(|(k, n)| format!("{} {n}개", NO_PICTURE.iter().fold(k.as_str(), |k, s| k.trim_end_matches(s)))).collect::<Vec<_>>().join(", ");
+        let mut out = Vec::new();
+        if !other.is_empty() {
+            out.push((true, format!("아직 지원하지 않아 표시하지 못한 객체: {}", list(&other))));
+        }
+        if !blank.is_empty() {
+            out.push((true, format!("그림 없이 저장되어 만든 프로그램 없이는 어디서도 보이지 않는 객체: {}", list(&blank))));
+            out.push((false, NO_PICTURE_HINT.to_string()));
+        }
+        out
+    }
+}
+
 /// One (group code, value) pair.
 #[derive(Clone, Debug)]
 struct Pair {
@@ -68,6 +93,9 @@ pub struct Extra {
     pub vis: Vec<VisParam>,
     /// Entity handle → its ACIS data.
     pub acis: HashMap<String, Acis>,
+    /// Entity handle → the picture the DWG keeps of it (proxy graphics),
+    /// for what can't be drawn otherwise.
+    pub previews: HashMap<String, Vec<u8>>,
 }
 
 /// Like `load`, with what the DWG converter leaves out of its DXF.
@@ -195,6 +223,33 @@ struct Block {
 }
 
 /// Split a run of pairs into entities (each starts at a code-0 pair).
+/// The outlines of the sheets' non-rectangular viewports (flag 0x10000),
+/// from the entities they name (340), flattened.
+fn viewport_clips(paper: &[RawEnt], blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report: &mut LoadReport) -> HashMap<String, Vec<DVec2>> {
+    let sheets: Vec<&RawEnt> = paper.iter().chain(blocks.raw.iter().filter(|(n, _)| n.to_uppercase().starts_with("*PAPER_SPACE")).flat_map(|(_, b)| b.ents.iter())).collect();
+    let mut out = HashMap::new();
+    for v in sheets.iter().filter(|e| e.kind == "VIEWPORT" && e.i(90, 0) & 0x10000 != 0) {
+        let Some(h) = v.s(340).map(handle_key) else { continue };
+        let Some(src) = sheets.iter().find(|e| e.s(5).map(handle_key).as_deref() == Some(h.as_str())) else { continue };
+        let start = doc.entities.len();
+        emit_all(std::slice::from_ref(*src), blocks, ctx, doc, report, None);
+        let made = doc.entities.split_off(start);
+        let pts: Vec<DVec2> = made.iter().flat_map(|e| crate::geom::strips(&e.geom)).max_by_key(|s| s.len()).unwrap_or_default().iter().map(|p| p.truncate()).collect();
+        // Closed: drop the repeated first point.
+        let mut pts = pts;
+        if pts.len() > 1 && pts[0].distance(pts[pts.len() - 1]) < 1e-9 {
+            pts.pop();
+        }
+        if pts.len() >= 3 {
+            out.insert(h, pts);
+        }
+    }
+    out
+}
+
+/// A LAYOUT object: name, tab order, block record handle, limits.
+type LayoutObj = (String, i64, String, Option<(DVec2, DVec2)>);
+
 fn split_entities(pairs: &[Pair]) -> Vec<RawEnt> {
     let mut out: Vec<RawEnt> = Vec::new();
     for p in pairs {
@@ -208,12 +263,17 @@ fn split_entities(pairs: &[Pair]) -> Vec<RawEnt> {
 }
 
 fn build(pairs: &[Pair], report: &mut LoadReport, extra: Extra) -> Document {
-    let Extra { mut vis, acis } = extra;
+    let Extra { mut vis, acis, previews } = extra;
     let mut doc = Document::default();
     doc.layer_index("0");
     let mut raw_blocks: HashMap<String, Block> = HashMap::new();
     let mut entities: Vec<RawEnt> = Vec::new();
     let mut image_files: HashMap<String, String> = HashMap::new();
+    let mut underlay_defs: HashMap<String, (crate::underlay::Kind, String, String)> = HashMap::new();
+    let mut insunits = 0;
+    let mut classes: Vec<String> = Vec::new();
+    // LAYOUT objects: name, tab order, block record handle, limits.
+    let mut layout_objs: Vec<LayoutObj> = Vec::new();
     let mut tables = Tables::default();
 
     // Walk sections.
@@ -229,12 +289,19 @@ fn build(pairs: &[Pair], report: &mut LoadReport, extra: Extra) -> Document {
             let body = &pairs[start.min(end)..end];
             match name.as_str() {
                 "TABLES" => tables = read_layers(body, &mut doc),
+                // Custom object classes, numbered from 500 in this order.
+                "CLASSES" => classes = split_entities(body).iter().filter(|c| c.kind == "CLASS").map(|c| c.s(1).unwrap_or("").trim().to_string()).collect(),
                 "HEADER" => {
                     if let Some(k) = body.iter().position(|p| p.code == 9 && p.value.trim() == "$LTSCALE")
                         && let Some(v) = body.get(k + 1).filter(|p| p.code == 40)
                         && v.f() > 0.0
                     {
                         doc.ltscale = v.f();
+                    }
+                    if let Some(k) = body.iter().position(|p| p.code == 9 && p.value.trim() == "$INSUNITS")
+                        && let Some(v) = body.get(k + 1).filter(|p| p.code == 70)
+                    {
+                        insunits = v.i();
                     }
                 }
                 "BLOCKS" => read_blocks(body, &mut raw_blocks),
@@ -251,6 +318,25 @@ fn build(pairs: &[Pair], report: &mut LoadReport, extra: Extra) -> Document {
                             "WIPEOUTVARIABLES" => doc.wipeout_frame = o.i(70, 1) != 0,
                             "RASTERVARIABLES" => doc.image_frame = o.i(70, 1) != 0,
                             "BLOCKVISIBILITYPARAMETER" => vis.push(read_visibility(&o)),
+                            "LAYOUT" => {
+                                // The layout's own groups follow its AcDbLayout marker.
+                                let at = o.pairs.iter().position(|p| p.code == 100 && p.value.trim() == "AcDbLayout").unwrap_or(0);
+                                let l = RawEnt { kind: "LAYOUT".into(), pairs: o.pairs[at..].to_vec() };
+                                let limits = (l.get(10).is_some() && l.get(11).is_some()).then(|| (DVec2::new(l.f(10, 0.0), l.f(20, 0.0)), DVec2::new(l.f(11, 0.0), l.f(21, 0.0))));
+                                if let (Some(name), Some(rec)) = (l.s(1), l.s(330)) {
+                                    layout_objs.push((name.to_string(), l.i(71, 0), handle_key(rec), limits));
+                                }
+                            }
+                            k @ ("PDFDEFINITION" | "DWFDEFINITION" | "DGNDEFINITION") => {
+                                let kind = match k {
+                                    "PDFDEFINITION" => crate::underlay::Kind::Pdf,
+                                    "DWFDEFINITION" => crate::underlay::Kind::Dwf,
+                                    _ => crate::underlay::Kind::Dgn,
+                                };
+                                if let Some(h) = o.s(5) {
+                                    underlay_defs.insert(h.trim().to_uppercase(), (kind, o.s(1).unwrap_or("").to_string(), o.s(2).unwrap_or("").to_string()));
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -266,9 +352,47 @@ fn build(pairs: &[Pair], report: &mut LoadReport, extra: Extra) -> Document {
     // Frozen copies of dynamic blocks, by the name of what they came from.
     let rep_source: HashMap<String, String> = tables.rep_source.iter().filter_map(|(anon, h)| Some((anon.clone(), tables.record_names.get(h)?.clone()))).collect();
     vis.retain(|v| !v.states.is_empty());
-    let blocks = Blocks { raw: raw_blocks, built: RefCell::new(HashMap::new()), building: RefCell::new(HashSet::new()), image_files, dim_text: tables.dim_text, acis, switched: vis.iter().flat_map(|v| v.all.iter().cloned()).collect(), vis, rep_source };
+    let mut blocks = Blocks { raw: raw_blocks, built: RefCell::new(HashMap::new()), building: RefCell::new(HashSet::new()), image_files, dim_text: tables.dim_text, acis, switched: vis.iter().flat_map(|v| v.all.iter().cloned()).collect(), vis, rep_source, shape_files: tables.shape_files, underlay_defs, insunits, layer_names: tables.layer_names.clone(), viewport_clips: HashMap::new(), classes, previews };
     let ctx = InsertCtx { m: DMat4::IDENTITY, layer: None, color: EntColor::ByLayer};
-    emit_all(&entities, &blocks, &ctx, &mut doc, report, None);
+    // Model space, and the first sheet's entities (group 67), which share
+    // the ENTITIES section; vertices and attributes go with their owner.
+    let (mut model, mut paper): (Vec<RawEnt>, Vec<RawEnt>) = (Vec::new(), Vec::new());
+    let mut on_paper = false;
+    for e in entities {
+        if !matches!(e.kind.as_str(), "VERTEX" | "ATTRIB" | "SEQEND") {
+            on_paper = e.i(67, 0) == 1;
+        }
+        if on_paper { paper.push(e) } else { model.push(e) }
+    }
+    emit_all(&model, &blocks, &ctx, &mut doc, report, None);
+    blocks.viewport_clips = viewport_clips(&paper, &blocks, &ctx, &mut doc, report);
+    // The sheets, in tab order: each from its paper space block.
+    layout_objs.sort_by_key(|l| l.1);
+    let mut paper_used = false;
+    for (name, order, rec, limits) in &layout_objs {
+        let Some(bname) = tables.record_names.get(rec) else { continue };
+        let upper = bname.to_uppercase();
+        if !upper.starts_with("*PAPER_SPACE") {
+            continue;
+        }
+        let start = doc.entities.len();
+        if upper == "*PAPER_SPACE" {
+            emit_all(&paper, &blocks, &ctx, &mut doc, report, None);
+            paper_used = true;
+        }
+        if let Some(b) = blocks.raw.get(bname.as_str()) {
+            emit_all(&b.ents, &blocks, &ctx, &mut doc, report, None);
+        }
+        let ents = doc.entities.split_off(start);
+        doc.layouts.push(crate::doc::Layout { name: name.clone(), order: *order, entities: ents, limits: *limits });
+    }
+    // Sheet entities with no layout to hold them (old files): one sheet.
+    if !paper.is_empty() && !paper_used {
+        let start = doc.entities.len();
+        emit_all(&paper, &blocks, &ctx, &mut doc, report, None);
+        let ents = doc.entities.split_off(start);
+        doc.layouts.push(crate::doc::Layout { name: "배치1".into(), order: 1, entities: ents, limits: None });
+    }
     // Named blocks nothing inserts are kept too (a block library).
     let mut names: Vec<&String> = blocks.raw.keys().filter(|n| !n.starts_with('*')).collect();
     names.sort();
@@ -295,6 +419,17 @@ struct Blocks {
     switched: HashSet<String>,
     /// "*U" block → the dynamic block it is a copy of.
     rep_source: HashMap<String, String>,
+    shape_files: Vec<String>,
+    /// Underlay definition handle → kind, file, page.
+    underlay_defs: HashMap<String, (crate::underlay::Kind, String, String)>,
+    insunits: i64,
+    layer_names: HashMap<String, String>,
+    /// Outlines of non-rectangular viewports, by the handle of the entity
+    /// that gives them; that entity becomes part of its viewport.
+    viewport_clips: HashMap<String, Vec<DVec2>>,
+    /// Custom classes' DXF names, class number 500 first.
+    classes: Vec<String>,
+    previews: HashMap<String, Vec<u8>>,
 }
 
 impl Blocks {
@@ -332,6 +467,10 @@ struct Tables {
     record_names: HashMap<String, String>,
     /// Anonymous block → handle of the dynamic block it shows.
     rep_source: HashMap<String, String>,
+    /// Shape files the styles load (flag 1), for SHAPE entities.
+    shape_files: Vec<String>,
+    /// Layer handle → name, for viewports' frozen layers.
+    layer_names: HashMap<String, String>,
 }
 
 fn read_layers(body: &[Pair], doc: &mut Document) -> Tables {
@@ -361,7 +500,13 @@ fn read_layers(body: &[Pair], doc: &mut Document) -> Tables {
         if e.kind == "STYLE" {
             let name = e.s(2).unwrap_or("").to_string();
             // Flag 1 = shape file, not a text style.
-            if name.is_empty() || e.i(70, 0) & 1 != 0 {
+            if e.i(70, 0) & 1 != 0 {
+                if let Some(f) = e.s(3).filter(|f| !f.is_empty()) {
+                    t.shape_files.push(f.to_string());
+                }
+                continue;
+            }
+            if name.is_empty() {
                 continue;
             }
             styles.push(TextStyle {
@@ -391,6 +536,9 @@ fn read_layers(body: &[Pair], doc: &mut Document) -> Tables {
             continue;
         }
         let Some(name) = e.s(2) else { continue };
+        if let Some(h) = e.s(5) {
+            t.layer_names.insert(handle_key(h), name.to_string());
+        }
         let color_num = e.i(62, 7);
         let color = match e.get(420) {
             Some(tc) => {
@@ -880,6 +1028,11 @@ fn emit_all(ents: &[RawEnt], blocks: &Blocks, ctx: &InsertCtx, doc: &mut Documen
     let mut i = 0;
     while i < ents.len() {
         let e = &ents[i];
+        // A viewport's clip outline is part of the viewport.
+        if !blocks.viewport_clips.is_empty() && e.s(5).is_some_and(|h| blocks.viewport_clips.contains_key(&handle_key(h))) {
+            i += 1;
+            continue;
+        }
         if let Some(m) = marks.as_deref_mut() {
             m.push((handle_key(e.s(5).unwrap_or("")), doc.entities.len()));
         }
@@ -941,6 +1094,35 @@ fn ocs_to_wcs(p: DVec3, normal: DVec3) -> DVec3 {
     ax * p.x + ay * p.y + normal * p.z
 }
 
+/// A pasted OLE object as a picture over its frame: upper-left corner 10,
+/// lower-right 11, the object's data in 310s. Objects with no picture we
+/// can show still keep their frame, and their data for saving.
+fn ole_frame(e: &RawEnt) -> Option<crate::doc::Image> {
+    let hex: String = e.pairs.iter().filter(|p| p.code == 310).map(|p| p.value.trim()).collect();
+    let raw: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
+    if raw.is_empty() {
+        return None;
+    }
+    let (ul, lr) = (e.v3(10), e.v3(11));
+    let (w, h) = ((lr.x - ul.x).abs(), (ul.y - lr.y).abs());
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let ole = crate::ole::Ole::new(e.s(3).unwrap_or("").to_string(), e.i(70, 2), e.i(71, 2), e.i(72, 0), raw);
+    let (pw, ph) = ole.picture.as_ref().map_or((1, 1), |p| p.dimensions());
+    let (pw, ph) = (pw.max(1) as f64, ph.max(1) as f64);
+    Some(crate::doc::Image {
+        path: String::new(),
+        pos: DVec3::new(ul.x.min(lr.x), ul.y.min(lr.y), ul.z),
+        u: DVec3::X * (w / pw),
+        v: DVec3::Y * (h / ph),
+        size: [pw, ph],
+        clip: None,
+        ole: Some(std::sync::Arc::new(ole)),
+        underlay: None,
+    })
+}
+
 /// Invisible and left out, unless a dynamic block's state shows it.
 fn hidden(e: &RawEnt, blocks: &Blocks) -> bool {
     e.i(60, 0) == 1 && !e.s(5).is_some_and(|h| blocks.switched.contains(&handle_key(h)))
@@ -971,6 +1153,8 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
                 v: e.v3(12),
                 size,
                 clip: (clip_on && pts.len() >= 2).then_some(pts),
+                ole: None,
+                underlay: None,
             };
             if e.kind == "WIPEOUT" {
                 let mut outline = img.outline();
@@ -984,6 +1168,10 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
                 push(doc, e, ctx, Geom::Image(Box::new(img)));
             }
         }
+        "OLE2FRAME" => match ole_frame(e) {
+            Some(img) => push(doc, e, ctx, Geom::Image(Box::new(img))),
+            None => *report.unsupported.entry(e.kind.clone()).or_default() += 1,
+        },
         "CIRCLE" => {
             let n = e.normal();
             push(doc, e, ctx, Geom::Circle { center: ocs_to_wcs(e.v3(10), n), radius: e.f(40, 0.0), normal: n });
@@ -1083,6 +1271,79 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
             };
             push(doc, e, ctx, Geom::Ellipse(Box::new(el)));
         }
+        "HELIX" => {
+            // A spline, then its axis and turns (AcDbHelix), left out.
+            let end = e.pairs.iter().position(|p| p.code == 100 && p.value.trim() == "AcDbHelix").unwrap_or(e.pairs.len());
+            let spline = RawEnt { kind: "SPLINE".into(), pairs: e.pairs[..end].to_vec() };
+            emit(&spline, blocks, ctx, doc, report);
+        }
+        "RTEXT" => {
+            // Remote text: shown as its text (or its expression, unevaluated).
+            let style = style_of(doc, e);
+            let mut t = Text::new(e.s(1).unwrap_or("").to_string(), DVec3::ZERO, e.f(40, 2.5), &style);
+            let n = e.normal();
+            t.normal = n;
+            t.pos = ocs_to_wcs(e.v3(10), n);
+            t.rotation = e.f(50, 0.0).to_radians();
+            push(doc, e, ctx, Geom::Text(Box::new(t)));
+        }
+        "ARCALIGNEDTEXT" => emit_arc_text(e, ctx, doc),
+        "PDFUNDERLAY" | "DWFUNDERLAY" | "DGNUNDERLAY" => match read_underlay(e, blocks) {
+            Ok((img, why)) => {
+                if let Some(why) = why {
+                    *report.unsupported.entry(format!("{} ({why})", e.kind)).or_default() += 1;
+                }
+                push(doc, e, ctx, Geom::Image(Box::new(img)));
+            }
+            Err(why) => *report.unsupported.entry(format!("{} ({why})", e.kind)).or_default() += 1,
+        },
+        "MPOLYGON" => {
+            // A hatch's boundary and fill, but the fill flag is 71 (70 is
+            // the version) and the fill has its own colour (63). Its
+            // outline always shows.
+            let mut pairs: Vec<Pair> = e.pairs.iter().filter(|p| p.code != 70).cloned().collect();
+            pairs.push(Pair { code: 70, value: e.i(71, 0).to_string() });
+            let Some(h) = read_hatch(&RawEnt { kind: "HATCH".into(), pairs }) else {
+                *report.unsupported.entry(e.kind.clone()).or_default() += 1;
+                return;
+            };
+            let n = e.normal();
+            let mut ents: Vec<Entity> = h
+                .loops
+                .iter()
+                .map(|l| Entity::new(0, EntColor::ByBlock, Geom::Polyline { verts: l.iter().map(|p| PolyVertex { pos: *p, bulge: 0.0 }).collect(), normal: n, closed: true }))
+                .collect();
+            let fill = match e.i(63, 0) {
+                c @ 1..=255 => EntColor::Color(Color::Aci(c as u8)),
+                _ => EntColor::ByBlock,
+            };
+            if e.i(71, 0) != 0 || e.s(2).is_some_and(|p| !p.is_empty() && !p.eq_ignore_ascii_case("SOLID")) {
+                ents.insert(0, Entity::new(0, fill, Geom::Hatch(Box::new(h))));
+            }
+            push_group(doc, e, ctx, "*MPOLYGON", ents);
+        }
+        "MESH" => {
+            let faces = read_mesh(e);
+            if faces.is_empty() {
+                *report.unsupported.entry(e.kind.clone()).or_default() += 1;
+            } else {
+                push(doc, e, ctx, Geom::Mesh(faces));
+            }
+        }
+        "SHAPE" => match shape_strokes(e, &blocks.shape_files) {
+            Some(strokes) => {
+                let n = e.normal();
+                let ents: Vec<Entity> = strokes
+                    .into_iter()
+                    .filter(|s| s.len() >= 2)
+                    .map(|s| Entity::new(0, EntColor::ByBlock, Geom::Polyline { verts: s.into_iter().map(|pos| PolyVertex { pos, bulge: 0.0 }).collect(), normal: n, closed: false }))
+                    .collect();
+                push_group(doc, e, ctx, "*SHAPE", ents);
+            }
+            None => *report.unsupported.entry("SHAPE (모양 파일 없음)".into()).or_default() += 1,
+        },
+        // Things that draw nothing themselves.
+        "LIGHT" | "CAMERA" | "SUN" | "SECTIONOBJECT" | "GEOPOSITIONMARKER" | "NAVISWORKSMODEL" => {}
         "SPLINE" => {
             let flags = e.i(70, 0);
             let mut sp = crate::doc::Spline { degree: e.i(71, 3).max(1) as usize, knots: Vec::new(), ctrl: Vec::new(), weights: Vec::new(), fit: Vec::new(), closed: flags & 1 != 0 };
@@ -1141,10 +1402,11 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
             };
             push(doc, e, ctx, Geom::AttDef(Box::new(a)));
         }
-        "3DSOLID" | "REGION" | "BODY" => {
+        "3DSOLID" | "REGION" | "BODY" | "SURFACE" | "EXTRUDEDSURFACE" | "LOFTEDSURFACE" | "REVOLVEDSURFACE" | "SWEPTSURFACE" | "PLANESURFACE" | "NURBSURFACE" => {
             let kind = match e.kind.as_str() {
                 "REGION" => crate::doc::SolidKind::Region,
                 "BODY" => crate::doc::SolidKind::Body,
+                k if k.ends_with("SURFACE") => crate::doc::SolidKind::Surface,
                 _ => crate::doc::SolidKind::Solid,
             };
             // From the DWG reader, or the entity's own encrypted lines.
@@ -1174,6 +1436,8 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
             });
             match solid {
                 Some(s) => push(doc, e, ctx, Geom::Solid(Box::new(s))),
+                // Its picture, at least.
+                None if draw_picture(e, None, blocks, ctx, doc) => {}
                 None => *report.unsupported.entry(e.kind.clone()).or_default() += 1,
             }
         }
@@ -1191,9 +1455,85 @@ fn emit(e: &RawEnt, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report
             };
             push(doc, e, ctx, Geom::Tolerance(Box::new(t)));
         }
-        "SEQEND" | "VIEWPORT" => {}
-        other => *report.unsupported.entry(other.to_string()).or_default() += 1,
+        "SEQEND" => {}
+        "VIEWPORT" => {
+            // Id 1 is the sheet's own view, not a window on it.
+            if e.i(69, 0) != 1 && e.f(40, 0.0) > 0.0 && e.f(41, 0.0) > 0.0 {
+                let v = crate::doc::Viewport {
+                    center: e.v3(10),
+                    width: e.f(40, 0.0),
+                    height: e.f(41, 0.0),
+                    target: e.v3(17),
+                    dir: DVec3::new(e.f(16, 0.0), e.f(26, 0.0), e.f(36, 1.0)).normalize_or(DVec3::Z),
+                    view_center: DVec2::new(e.f(12, 0.0), e.f(22, 0.0)),
+                    view_height: e.f(45, 1.0).max(1e-12),
+                    twist: e.f(51, 0.0).to_radians(),
+                    on: e.i(68, 1) != 0,
+                    frozen: e.pairs.iter().filter(|p| p.code == 331).filter_map(|p| blocks.layer_names.get(&handle_key(&p.value)).cloned()).collect(),
+                    clip: (e.i(90, 0) & 0x10000 != 0).then(|| e.s(340).and_then(|h| blocks.viewport_clips.get(&handle_key(h)).cloned())).flatten(),
+                };
+                push(doc, e, ctx, Geom::Viewport(Box::new(v)));
+            }
+        }
+        // Objects of programs we do not know (ACAD_PROXY_ENTITY, Civil 3D
+        // and other add-ons): the picture they left for us, if any.
+        other => {
+            // A proxy says which program's object it stands for.
+            let name = match other {
+                "ACAD_PROXY_ENTITY" => e.get(91).and_then(|c| usize::try_from(c.i() - 500).ok()).and_then(|k| blocks.classes.get(k)).filter(|n| !n.is_empty()).map_or(other, |n| n.as_str()),
+                _ => other,
+            };
+            // Its picture, as the program that made it drew it.
+            let data = proxy_graphics(e).filter(|d| d.len() > 8).or_else(|| preview_of(e, blocks).cloned());
+            if draw_picture(e, data.as_deref(), blocks, ctx, doc) {
+                return;
+            }
+            let why = match data {
+                Some(d) if crate::proxy::read(&d, &crate::proxy::Context { layers: &[], style: &Default::default() }).is_none() => "그림 데이터를 읽지 못함",
+                Some(_) => "그림 데이터가 비어 있음",
+                None if other == "ACAD_PROXY_ENTITY" || e.s(5).is_some_and(|h| blocks.previews.contains_key(&handle_key(h))) => "그림 데이터 없음",
+                None => "",
+            };
+            let key = if why.is_empty() { name.to_string() } else { format!("{name} ({why})") };
+            *report.unsupported.entry(key).or_default() += 1;
+        }
     }
+}
+
+/// The picture the DWG keeps of `e`, from the DWG reader.
+fn preview_of<'a>(e: &RawEnt, blocks: &'a Blocks) -> Option<&'a Vec<u8>> {
+    e.s(5).and_then(|h| blocks.previews.get(&handle_key(h))).filter(|d| d.len() > 8)
+}
+
+/// Draws `e` from a picture of it (`data`, else the DWG's), as a group;
+/// false when there is none or it draws nothing.
+fn draw_picture(e: &RawEnt, data: Option<&[u8]>, blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document) -> bool {
+    let Some(data) = data.or_else(|| preview_of(e, blocks).map(Vec::as_slice)) else { return false };
+    let layers: Vec<usize> = (0..doc.layers.len()).collect();
+    let style = doc.styles.first().cloned().unwrap_or_default();
+    match crate::proxy::read(data, &crate::proxy::Context { layers: &layers, style: &style }) {
+        Some(d) if !d.ents.is_empty() => {
+            push_group(doc, e, ctx, "*PROXY", d.ents);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// An entity's proxy graphics: a byte count (92, or 160 for big ones)
+/// followed by the bytes in 310s.
+fn proxy_graphics(e: &RawEnt) -> Option<Vec<u8>> {
+    let k = e.pairs.windows(2).position(|w| matches!(w[0].code, 92 | 160) && w[1].code == 310)?;
+    let size = e.pairs[k].i().max(0) as usize;
+    let mut data = Vec::with_capacity(size);
+    for p in e.pairs[k + 1..].iter().take_while(|p| p.code == 310) {
+        let hex = p.value.trim();
+        data.extend((0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()));
+    }
+    (data.len() >= size && size >= 8).then(|| {
+        data.truncate(size);
+        data
+    })
 }
 
 fn emit_insert(e: &RawEnt, attribs: &[RawEnt], blocks: &Blocks, ctx: &InsertCtx, doc: &mut Document, report: &mut LoadReport) {
@@ -1280,6 +1620,177 @@ fn arrow_head(tip: DVec3, from: DVec3, size: f64, n: DVec3) -> Option<Entity> {
 
 /// Entities that make up one object of the file (a leader, a multiline),
 /// kept together as a small unnamed block on the object's layer.
+/// An underlay as a picture of its page, placed by insertion point,
+/// scale and rotation, clipped by its boundary (given in the page's own
+/// units from the insertion point).
+/// One that can't be shown comes back as a frame only (its clip, or a
+/// unit square), with why: it is still written back on saving.
+fn read_underlay(e: &RawEnt, blocks: &Blocks) -> Result<(crate::doc::Image, Option<&'static str>), &'static str> {
+    use crate::underlay::{Kind, Underlay};
+    let kind = Kind::from_entity(&e.kind).ok_or("?")?;
+    let (_, path, page) = e.s(340).and_then(|h| blocks.underlay_defs.get(&h.trim().to_uppercase())).cloned().ok_or("정의 없음")?;
+    let (flags, contrast, fade) = (e.i(280, 2), e.i(281, 100), e.i(282, 0));
+    let loaded = if kind == Kind::Pdf { Underlay::load(kind, path.clone(), page.clone(), flags, contrast, fade, blocks.insunits) } else { None };
+    let (u, why) = match loaded {
+        Some(u) => (u, None),
+        None => {
+            // The frame: as far as the clip reaches, from the page's corner.
+            let far = e.pairs.iter().filter(|p| p.code == 11).zip(e.pairs.iter().filter(|p| p.code == 21)).fold(DVec2::ZERO, |m, (x, y)| m.max(DVec2::new(x.f(), y.f())));
+            let size = if far.x > 1e-9 && far.y > 1e-9 { [far.x, far.y] } else { [1.0, 1.0] };
+            let why = if kind == Kind::Pdf { "파일 없음, 틀만 표시" } else { "표시할 수 없는 형식, 틀만 표시" };
+            (Underlay::placeholder(kind, path, page, flags, contrast, fade, blocks.insunits, size), Some(why))
+        }
+    };
+    let (pw, ph) = u.picture.as_ref().map_or((1, 1), |p| p.dimensions());
+    let (pw, ph) = (pw.max(1) as f64, ph.max(1) as f64);
+    let n = e.normal();
+    let (ax, ay) = ocs_axes(n);
+    let rot = e.f(50, 0.0).to_radians();
+    let dx = ax * rot.cos() + ay * rot.sin();
+    let dy = ay * rot.cos() - ax * rot.sin();
+    let (sx, sy) = (e.f(41, 1.0), e.f(42, 1.0));
+    let [w, h] = u.page_size;
+    let pts: Vec<DVec2> = e.pairs.iter().filter(|p| p.code == 11).zip(e.pairs.iter().filter(|p| p.code == 21)).map(|(x, y)| DVec2::new(x.f() / w * pw - 0.5, (h - y.f()) / h * ph - 0.5)).collect();
+    let img = crate::doc::Image {
+        path: String::new(),
+        pos: e.v3(10),
+        u: dx * (w * sx / pw),
+        v: dy * (h * sy / ph),
+        size: [pw, ph],
+        clip: (e.i(280, 0) & 1 != 0 && pts.len() >= 2).then_some(pts),
+        ole: None,
+        underlay: Some(Arc::new(u)),
+    };
+    Ok((img, why))
+}
+
+/// Text set along an arc (Express Tools' ARCALIGNEDTEXT), one text per
+/// character, kept together as a group.
+fn emit_arc_text(e: &RawEnt, ctx: &InsertCtx, doc: &mut Document) {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let n = e.normal();
+    let style = style_of(doc, e);
+    let text: Vec<char> = e.s(1).unwrap_or("").chars().collect();
+    let (h, radius) = (e.f(42, 2.5).max(1e-9), e.f(40, 0.0));
+    if text.is_empty() || radius <= 0.0 {
+        return;
+    }
+    let width = e.f(41, 1.0).max(1e-6);
+    let spacing = e.f(43, 0.0);
+    let offset = e.f(44, 0.0);
+    let (start, mut end) = (e.f(50, 0.0).to_radians(), e.f(51, 0.0).to_radians());
+    if end <= start {
+        end += TAU;
+    }
+    let outward = e.i(71, 1) != 2;
+    let convex = e.i(73, 1) != 2;
+    let reverse = e.i(70, 0) != 0;
+    // Where the baseline runs: the glyphs grow away from it.
+    let r = match (convex, outward) {
+        (true, true) => radius + offset,
+        (true, false) => radius + offset + h,
+        (false, true) => radius - offset - h,
+        (false, false) => radius - offset,
+    }
+    .max(h * 0.1);
+    let one = |c: char| {
+        let mut t = Text::new(c.to_string(), DVec3::ZERO, h, &style);
+        t.width = width;
+        t
+    };
+    let widths: Vec<f64> = text.iter().map(|c| if c.is_whitespace() { h * width * 0.6 } else { let l = crate::text::layout(&one(*c)); l.corners[0].distance(l.corners[1]) }).collect();
+    let total: f64 = widths.iter().sum::<f64>() + spacing * (text.len() - 1) as f64;
+    let span = (end - start) * r;
+    // Reading runs clockwise when the letters stand outward.
+    let sign = if outward { -1.0 } else { 1.0 };
+    let (from, gap) = match e.i(72, 1) {
+        1 if text.len() > 1 => (0.0, spacing + (span - total).max(0.0) / (text.len() - 1) as f64),
+        2 => (0.0, spacing),
+        3 => ((span - total).max(0.0), spacing),
+        _ => ((span - total).max(0.0) / 2.0, spacing),
+    };
+    let begin = if outward { end } else { start };
+    let mut along = from;
+    let order: Vec<usize> = if reverse { (0..text.len()).rev().collect() } else { (0..text.len()).collect() };
+    let mut ents = Vec::new();
+    for k in order {
+        let a = begin + sign * (along + widths[k] / 2.0) / r;
+        along += widths[k] + gap;
+        if text[k].is_whitespace() {
+            continue;
+        }
+        let mut t = one(text[k]);
+        t.halign = 1;
+        t.normal = n;
+        t.pos = ocs_to_wcs(e.v3(10) + DVec3::new(a.cos(), a.sin(), 0.0) * r, n);
+        t.rotation = a + sign * FRAC_PI_2;
+        ents.push(Entity::new(0, EntColor::ByBlock, Geom::Text(Box::new(t))));
+    }
+    push_group(doc, e, ctx, "*ARCTEXT", ents);
+}
+
+/// A subdivision mesh at its base level: vertices (92 then 10s), then
+/// faces (93, then 90s: a corner count followed by vertex indices).
+fn read_mesh(e: &RawEnt) -> Vec<MeshFace> {
+    let mut c = Cursor { pairs: &e.pairs, i: 0 };
+    while c.peek().is_some_and(|p| p.code != 92) {
+        c.i += 1;
+    }
+    let count = c.n(92).max(0) as usize;
+    let mut verts = Vec::with_capacity(count);
+    for _ in 0..count {
+        verts.push(read_point(&mut c, 10));
+    }
+    while c.peek().is_some_and(|p| p.code != 93) {
+        c.i += 1;
+    }
+    let size = c.n(93).max(0) as usize;
+    let list: Vec<i64> = (0..size).map(|_| c.n(90)).collect();
+    let mut faces = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        let k = list[i].max(0) as usize;
+        let idx: Option<Vec<DVec3>> = list.get(i + 1..i + 1 + k).map(|ix| ix.iter().filter_map(|&j| verts.get(j as usize).copied()).collect());
+        i += 1 + k;
+        let Some(p) = idx.filter(|p| p.len() == k && k >= 3) else { continue };
+        if k == 4 {
+            faces.push(MeshFace { pts: [p[0], p[1], p[2], p[3]], hidden: 0 });
+            continue;
+        }
+        // A fan of triangles; the edges inside the polygon are hidden.
+        for j in 1..k - 1 {
+            let mut hidden = 0;
+            if j > 1 {
+                hidden |= 1;
+            }
+            if j < k - 2 {
+                hidden |= 4 | 8;
+            }
+            faces.push(MeshFace { pts: [p[0], p[j], p[j + 1], p[j + 1]], hidden });
+        }
+    }
+    faces
+}
+
+/// A SHAPE's strokes in the drawing: the named shape from the drawing's
+/// shape files, sized, slanted, turned and placed.
+fn shape_strokes(e: &RawEnt, files: &[String]) -> Option<Vec<Vec<DVec3>>> {
+    let name = e.s(2)?;
+    let (font, glyph) = files.iter().filter_map(|f| crate::text::shx(f)).find_map(|f| f.shape(name).map(|g| (f, g)))?;
+    let size = e.f(40, 1.0);
+    let scale = if font.has_header { size / font.above.max(1e-9) } else { size };
+    let (sx, sy) = (scale * e.f(41, 1.0), scale);
+    let (rot, obl) = (e.f(50, 0.0).to_radians(), e.f(51, 0.0).to_radians());
+    let (n, at) = (e.normal(), e.v3(10));
+    let (cr, sr) = (rot.cos(), rot.sin());
+    let place = |p: DVec2| {
+        let q = DVec2::new(p.x * sx + p.y * sy * obl.tan(), p.y * sy);
+        let r = DVec2::new(q.x * cr - q.y * sr, q.x * sr + q.y * cr);
+        ocs_to_wcs(at + r.extend(0.0), n)
+    };
+    Some(glyph.strokes.iter().map(|s| s.iter().map(|p| place(*p)).collect()).collect())
+}
+
 fn push_group(doc: &mut Document, e: &RawEnt, ctx: &InsertCtx, name: &str, mut ents: Vec<Entity>) {
     if ents.is_empty() {
         return;
@@ -1625,5 +2136,256 @@ mod tests {
         let (doc, rep) = load(&bytes).unwrap();
         assert_eq!(rep.encoding, "EUC-KR");
         assert!(doc.layers.iter().any(|l| l.name == "치수"));
+    }
+
+    /// A drawing with these tables and entities, written as AutoCAD would.
+    fn drawing(tables: &str, entities: &str) -> String {
+        format!("0\nSECTION\n2\nTABLES\n{tables}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n")
+    }
+
+    #[test]
+    fn reads_mesh_helix_and_remote_text() {
+        // A unit cube mesh (ezdxf's), a helix and an RTEXT.
+        let mut mesh = String::from("0\nMESH\n8\n0\n100\nAcDbSubDMesh\n71\n2\n72\n0\n91\n0\n92\n8\n");
+        for (x, y, z) in [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)] {
+            mesh += &format!("10\n{x}\n20\n{y}\n30\n{z}\n");
+        }
+        // Four quads, then one pentagon-ish face reusing corners.
+        let faces: &[&[i32]] = &[&[0, 3, 2, 1], &[4, 5, 6, 7], &[0, 1, 5, 4], &[1, 2, 6, 5], &[2, 3, 7, 6, 2]];
+        let list: Vec<i32> = faces.iter().flat_map(|f| std::iter::once(f.len() as i32).chain(f.iter().copied())).collect();
+        mesh += &format!("93\n{}\n", list.len());
+        for v in list {
+            mesh += &format!("90\n{v}\n");
+        }
+        mesh += "94\n0\n95\n0\n90\n0\n";
+        let mut helix = String::from("0\nHELIX\n8\n0\n100\nAcDbSpline\n70\n0\n71\n3\n72\n8\n73\n4\n74\n0\n");
+        for k in [0, 0, 0, 0, 1, 1, 1, 1] {
+            helix += &format!("40\n{k}\n");
+        }
+        for (x, y) in [(5, 0), (5, 3), (-5, 3), (-5, 0)] {
+            helix += &format!("10\n{x}\n20\n{y}\n30\n0\n");
+        }
+        // The helix part's own points must not be taken for control points.
+        helix += "100\nAcDbHelix\n90\n31\n91\n8\n10\n0\n20\n0\n30\n0\n11\n5\n21\n0\n31\n0\n12\n0\n22\n0\n32\n1\n40\n5\n41\n3\n42\n2\n290\n1\n280\n1\n";
+        let rtext = "0\nRTEXT\n8\n0\n100\nRText\n10\n3\n20\n4\n30\n0\n50\n90\n40\n2.5\n7\nStandard\n70\n0\n1\n도면 이름\n";
+        let (doc, rep) = load(drawing("", &(mesh + &helix + rtext)).as_bytes()).unwrap();
+        assert!(rep.unsupported.is_empty(), "{:?}", rep.unsupported);
+        let Geom::Mesh(f) = &doc.entities[0].geom else { panic!("{}", doc.entities[0].geom.kind_name()) };
+        assert_eq!(f.len(), 4 + 3, "four quads and a fan of three triangles");
+        assert_eq!(f[0].pts[2], DVec3::new(1.0, 1.0, 0.0));
+        let Geom::Spline(sp) = &doc.entities[1].geom else { panic!() };
+        assert_eq!(sp.ctrl.len(), 4);
+        let Geom::Text(t) = &doc.entities[2].geom else { panic!() };
+        assert_eq!(t.text, "도면 이름");
+        assert_eq!(t.pos, DVec3::new(3.0, 4.0, 0.0));
+        assert!((t.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reads_arc_aligned_text() {
+        // "ABC" on top of an arc of radius 10 from 0 to 180 degrees, centred.
+        let e = "0\nARCALIGNEDTEXT\n8\n0\n100\nAcDbArcAlignedText\n1\nABC\n7\nStandard\n10\n0\n20\n0\n30\n0\n40\n10\n41\n1\n42\n2\n43\n0\n44\n0\n50\n0\n51\n180\n70\n0\n71\n1\n72\n4\n73\n1\n";
+        let (doc, rep) = load(drawing("", e).as_bytes()).unwrap();
+        assert!(rep.unsupported.is_empty(), "{:?}", rep.unsupported);
+        let Geom::Insert(ins) = &doc.entities[0].geom else { panic!() };
+        let texts: Vec<&Text> = ins.block.ents.iter().filter_map(|e| if let Geom::Text(t) = &e.geom { Some(&**t) } else { None }).collect();
+        assert_eq!(texts.iter().map(|t| t.text.as_str()).collect::<String>(), "ABC");
+        // Centred: B near the top (letters differ in width), A to its left,
+        // C to its right, all on the arc.
+        assert!(texts[1].pos.x.abs() < 0.2, "{:?}", texts[1].pos);
+        assert!(texts[0].pos.x < 0.0 && texts[2].pos.x > 0.0);
+        for t in &texts {
+            assert!((t.pos.length() - 10.0).abs() < 1e-9);
+        }
+        // Upright at the top, leaning along the arc either side.
+        assert!(texts[1].rotation.abs() < 0.02);
+        assert!(texts[0].rotation > 0.05 && texts[2].rotation < -0.05);
+    }
+
+    #[test]
+    fn reads_shapes_from_the_drawings_shape_file() {
+        // A shape file with one shape, "BOX": 4 along +X, then 4 up.
+        let dir = std::env::temp_dir().join(format!("ttukttak-shape-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shx = b"AutoCAD-86 shapes 1.0\r\n\x1a".to_vec();
+        let def = b"BOX\0\x40\x44\0";
+        for v in [1u16, 1, 1, 1, def.len() as u16] {
+            shx.extend(v.to_le_bytes());
+        }
+        shx.extend(def);
+        std::fs::write(dir.join("testshp.shx"), shx).unwrap();
+        crate::text::set_drawing_dir(Some(&dir));
+        let tables = "0\nTABLE\n2\nSTYLE\n0\nSTYLE\n2\n\n70\n1\n3\ntestshp.shx\n0\nENDTAB\n";
+        let e = "0\nSHAPE\n8\n0\n100\nAcDbShape\n10\n10\n20\n20\n30\n0\n40\n2\n2\nBOX\n50\n90\n";
+        let (doc, rep) = load(drawing(tables, e).as_bytes()).unwrap();
+        assert!(rep.unsupported.is_empty(), "{:?}", rep.unsupported);
+        let Geom::Insert(ins) = &doc.entities[0].geom else { panic!() };
+        let Geom::Polyline { verts, .. } = &ins.block.ents[0].geom else { panic!() };
+        let pts: Vec<DVec3> = verts.iter().map(|v| v.pos).collect();
+        // Size 2, turned 90 degrees: +X becomes +Y.
+        let want = [DVec3::new(10.0, 20.0, 0.0), DVec3::new(10.0, 28.0, 0.0), DVec3::new(2.0, 28.0, 0.0)];
+        assert_eq!(pts.len(), 3);
+        for (a, b) in pts.iter().zip(want) {
+            assert!(a.distance(b) < 1e-9, "{pts:?}");
+        }
+        // Without the file: reported, not dropped silently.
+        let (_, rep) = load(drawing(&tables.replace("testshp", "없는모양"), e).as_bytes()).unwrap();
+        assert_eq!(rep.unsupported.len(), 1);
+        crate::text::set_drawing_dir(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_surfaces_like_bodies() {
+        let mut e = String::from("0\nEXTRUDEDSURFACE\n8\n0\n100\nAcDbModelerGeometry\n70\n1\n");
+        for l in crate::acis::tests::CONE.lines() {
+            e += &format!("1\n{}\n", crate::acis::encrypt(l));
+        }
+        e += "100\nAcDbSurface\n71\n6\n72\n6\n100\nAcDbExtrudedSurface\n";
+        let (doc, rep) = load(drawing("", &e).as_bytes()).unwrap();
+        assert!(rep.unsupported.is_empty(), "{:?}", rep.unsupported);
+        let Geom::Solid(s) = &doc.entities[0].geom else { panic!() };
+        assert_eq!(s.kind, crate::doc::SolidKind::Surface);
+        assert!(!s.mesh.tris.is_empty());
+    }
+
+    #[test]
+    fn non_drawing_objects_are_not_reported() {
+        let e = "0\nLIGHT\n8\n0\n100\nAcDbLight\n1\n전등\n0\nCAMERA\n8\n0\n";
+        let (doc, rep) = load(drawing("", e).as_bytes()).unwrap();
+        assert!(rep.unsupported.is_empty() && doc.entities.is_empty(), "{:?}", rep.unsupported);
+    }
+
+    #[test]
+    fn reads_mpolygons_as_fill_and_outline() {
+        // ezdxf's: a 10 x 10 square with a triangular hole, solid green fill.
+        let e = "0\nMPOLYGON\n5\n2F\n100\nAcDbEntity\n8\n0\n62\n1\n100\nAcDbMPolygon\n70\n1\n10\n0.0\n20\n0.0\n30\n0.0\n210\n0.0\n220\n0.0\n230\n1.0\n2\nSOLID\n71\n1\n91\n2\n92\n3\n73\n1\n72\n0\n93\n4\n10\n0.0\n20\n0.0\n10\n10.0\n20\n0.0\n10\n10.0\n20\n10.0\n10\n0.0\n20\n10.0\n92\n2\n73\n1\n72\n0\n93\n3\n10\n3.0\n20\n3.0\n10\n6.0\n20\n3.0\n10\n6.0\n20\n6.0\n76\n1\n63\n3\n11\n0.0\n21\n0.0\n99\n0\n";
+        let (doc, rep) = load(drawing("", e).as_bytes()).unwrap();
+        assert!(rep.unsupported.is_empty(), "{:?}", rep.unsupported);
+        let Geom::Insert(ins) = &doc.entities[0].geom else { panic!() };
+        let Geom::Hatch(h) = &ins.block.ents[0].geom else { panic!() };
+        assert_eq!(h.loops.len(), 2);
+        assert_eq!(h.loops[1].len(), 3);
+        assert_eq!(ins.block.ents[0].color, EntColor::Color(Color::Aci(3)));
+        let outlines = ins.block.ents.iter().filter(|e| matches!(e.geom, Geom::Polyline { closed: true, .. })).count();
+        assert_eq!(outlines, 2);
+    }
+
+    #[test]
+    fn draws_unknown_objects_from_their_proxy_graphics() {
+        use crate::proxy::tests::{Writer, f};
+        let mut poly = 2u32.to_le_bytes().to_vec();
+        poly.extend(f(&[0.0, 0.0, 0.0, 20.0, 0.0, 0.0]));
+        // Layer 1 in table order is "측점".
+        let data = Writer::new().cmd(16, &1u32.to_le_bytes()).cmd(6, &poly).done();
+        let hex: Vec<String> = data.chunks(127).map(|c| c.iter().map(|b| format!("{b:02X}")).collect()).collect();
+        let tables = "0\nTABLE\n2\nLAYER\n0\nLAYER\n2\n0\n70\n0\n62\n7\n0\nLAYER\n2\n측점\n70\n0\n62\n1\n0\nENDTAB\n";
+        // A Civil 3D object, and an ACAD_PROXY_ENTITY with the same picture.
+        let mut e = format!("0\nAECC_COGO_POINT\n8\n0\n100\nAcDbEntity\n92\n{}\n", data.len());
+        for h in &hex {
+            e += &format!("310\n{h}\n");
+        }
+        e += "100\nAeccDbCogoPoint\n90\n7\n";
+        e += &format!("0\nACAD_PROXY_ENTITY\n8\n0\n100\nAcDbProxyEntity\n90\n498\n91\n500\n92\n{}\n", data.len());
+        for h in &hex {
+            e += &format!("310\n{h}\n");
+        }
+        e += "93\n0\n";
+        // One with no picture is still reported.
+        e += "0\nAECC_ALIGNMENT\n8\n0\n100\nAcDbEntity\n";
+        let (doc, rep) = load(drawing(tables, &e).as_bytes()).unwrap();
+        assert_eq!(rep.unsupported.keys().collect::<Vec<_>>(), ["AECC_ALIGNMENT"]);
+        assert_eq!(doc.entities.len(), 2);
+        for ent in &doc.entities {
+            let Geom::Insert(ins) = &ent.geom else { panic!() };
+            let Geom::Polyline { verts, .. } = &ins.block.ents[0].geom else { panic!() };
+            assert_eq!(verts[1].pos, DVec3::new(20.0, 0.0, 0.0));
+            assert_eq!(doc.layers[ins.block.ents[0].layer].name, "측점");
+        }
+    }
+
+    #[test]
+    fn names_proxies_and_draws_from_the_dwgs_pictures() {
+        use crate::proxy::tests::{Writer, f};
+        let mut poly = 2u32.to_le_bytes().to_vec();
+        poly.extend(f(&[0.0, 0.0, 0.0, 30.0, 0.0, 0.0]));
+        let picture = Writer::new().cmd(6, &poly).done();
+        // Classes 500 and 501; a wall with only the header for a picture,
+        // and a surface whose ACIS can't be read, which the DWG has a
+        // picture of (as dwgread gives it).
+        let classes = "0\nSECTION\n2\nCLASSES\n0\nCLASS\n1\nTCH_WALL\n2\nTDbWall\n0\nCLASS\n1\nTCH_BLOCK_INSERT\n2\nTDbBlockInsert\n0\nENDSEC\n";
+        let ents = "0\nACAD_PROXY_ENTITY\n5\n2A\n8\n0\n100\nAcDbProxyEntity\n90\n498\n91\n501\n92\n8\n310\n0800000000000000\n0\nEXTRUDEDSURFACE\n5\n2B\n8\n0\n100\nAcDbModelerGeometry\n";
+        let text = format!("{classes}{}", drawing("", ents));
+        let (doc, rep) = load(text.as_bytes()).unwrap();
+        assert_eq!(doc.entities.len(), 0);
+        let mut keys: Vec<&String> = rep.unsupported.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["EXTRUDEDSURFACE", "TCH_BLOCK_INSERT (그림 데이터 없음)"]);
+        // Said apart, with what to do about it.
+        let said: Vec<(bool, String)> = vec![
+            (true, "아직 지원하지 않아 표시하지 못한 객체: EXTRUDEDSURFACE 1개".into()),
+            (true, "그림 없이 저장되어 만든 프로그램 없이는 어디서도 보이지 않는 객체: TCH_BLOCK_INSERT 1개".into()),
+            (false, NO_PICTURE_HINT.into()),
+        ];
+        assert_eq!(rep.messages(), said);
+        let extra = Extra { previews: [("2B".to_string(), picture)].into_iter().collect(), ..Default::default() };
+        let (doc, rep) = load_with(text.as_bytes(), extra).unwrap();
+        assert_eq!(rep.unsupported.keys().collect::<Vec<_>>(), ["TCH_BLOCK_INSERT (그림 데이터 없음)"]);
+        let Some(Geom::Insert(ins)) = doc.entities.first().map(|e| &e.geom) else { panic!("{:?}", doc.entities) };
+        let Geom::Polyline { verts, .. } = &ins.block.ents[0].geom else { panic!() };
+        assert_eq!(verts[1].pos, DVec3::new(30.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn places_pdf_underlays_and_writes_them_back() {
+        // A 144 x 72 pt page (2 x 1 inch = 50.8 x 25.4 mm), at (100, 50),
+        // scale 2, turned 90 degrees, in a millimetre drawing.
+        let dir = std::env::temp_dir().join(format!("ttukttak-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("배치도.pdf");
+        std::fs::write(&file, crate::underlay::tests::pdf(144, 72)).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let text = format!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nPDFUNDERLAY\n5\n80\n8\n0\n100\nAcDbUnderlayReference\n340\n81\n10\n100\n20\n50\n30\n0\n41\n2\n42\n2\n43\n2\n50\n90\n280\n10\n281\n100\n282\n0\n0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nPDFDEFINITION\n5\n81\n100\nAcDbUnderlayDefinition\n1\n{path}\n2\n1\n0\nENDSEC\n0\nEOF\n"
+        );
+        let (doc, rep) = load(text.as_bytes()).unwrap();
+        assert!(rep.unsupported.is_empty(), "{:?}", rep.unsupported);
+        let Geom::Image(img) = &doc.entities[0].geom else { panic!() };
+        let u = img.underlay.as_ref().unwrap();
+        assert!((u.page_size[0] - 50.8).abs() < 1e-9 && (u.page_size[1] - 25.4).abs() < 1e-9);
+        assert!(img.embedded().is_some());
+        // Corners: the page's width runs up (+Y), its height to -X.
+        let o = img.outline();
+        let (lo, hi) = o.iter().fold((DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)), |(a, b), p| (a.min(*p), b.max(*p)));
+        assert!(lo.distance(DVec3::new(100.0 - 50.8, 50.0, 0.0)) < 1e-6, "{lo}");
+        assert!(hi.distance(DVec3::new(100.0, 50.0 + 101.6, 0.0)) < 1e-6, "{hi}");
+
+        // Saved and read again: the same place.
+        let (back, rep) = load(&crate::dxf_r2000::write(&doc)).unwrap();
+        assert!(rep.unsupported.is_empty(), "{:?}", rep.unsupported);
+        let Geom::Image(b) = &back.entities[0].geom else { panic!() };
+        assert_eq!(b.underlay.as_ref().unwrap().path, path);
+        for (p, q) in b.outline().iter().zip(&o) {
+            assert!(p.distance(*q) < 1e-6, "{p} {q}");
+        }
+        // Without the file: reported, kept as a frame, and written back.
+        let gone = text.replace(&path, "C:\\없는 폴더\\없음.pdf");
+        let (kept, rep) = load(gone.as_bytes()).unwrap();
+        assert_eq!(rep.unsupported.keys().collect::<Vec<_>>(), ["PDFUNDERLAY (파일 없음, 틀만 표시)"]);
+        let Geom::Image(k) = &kept.entities[0].geom else { panic!() };
+        assert!(k.underlay.as_ref().unwrap().picture.is_none());
+        let saved = encoding_rs::EUC_KR.decode(&crate::dxf_r2000::write(&kept)).0.into_owned();
+        assert!(saved.contains("PDFUNDERLAY") && saved.contains("없음.pdf"));
+        // The same scale and place as the original said.
+        let num = |src: &str, code: &str| -> f64 {
+            let at = src.find("AcDbUnderlayReference").unwrap();
+            let lines: Vec<&str> = src[at..].lines().map(str::trim).collect();
+            let k = lines.iter().position(|l| *l == code).unwrap();
+            lines[k + 1].parse().unwrap()
+        };
+        for code in ["41", "10", "20", "50"] {
+            assert!((num(&saved, code) - num(&gone, code)).abs() < 1e-6, "{code}: {} vs {}", num(&saved, code), num(&gone, code));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
