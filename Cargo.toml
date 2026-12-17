@@ -1,6 +1,6 @@
 [package]
 name = "ttukttak-cad"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "뚝딱캐드 — 무료 2D/3D CAD"
 license = "GPL-3.0-or-later"

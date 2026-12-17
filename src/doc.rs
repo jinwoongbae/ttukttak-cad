@@ -777,6 +777,13 @@ pub fn geom_bounds(g: &Geom) -> Option<(DVec3, DVec3)> {
     if let Geom::XLine { base, .. } = g {
         return Some((*base, *base));
     }
+    // Empty text has no size, as in AutoCAD: a stray one far from the
+    // drawing must not stretch "zoom extents" over empty space.
+    if let Geom::Text(t) = g
+        && t.text.is_empty()
+    {
+        return None;
+    }
     let extra: Vec<DVec3> = match g {
         Geom::Text(t) => crate::text::layout(t).corners.to_vec(),
         Geom::AttDef(a) => crate::text::layout(&a.tag_text()).corners.to_vec(),
@@ -875,4 +882,23 @@ fn hsv(h: f32, s: f32, v: f32) -> Rgb {
     };
     let to = |f: f32| ((f + m) * 255.0).round() as u8;
     Rgb(to(r), to(g), to(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_text_does_not_stretch_extents() {
+        let st = TextStyle::default();
+        let mut doc = Document::default();
+        doc.entities.push(Entity::new(0, EntColor::ByLayer, Geom::Line(DVec3::new(100.0, 100.0, 0.0), DVec3::new(110.0, 105.0, 0.0))));
+        // A blank text far away, as some drawings carry.
+        doc.entities.push(Entity::new(0, EntColor::ByLayer, Geom::Text(Box::new(Text::new(String::new(), DVec3::new(-5000.0, -5000.0, 0.0), 2.5, &st)))));
+        let (lo, hi) = doc.bounds().unwrap();
+        assert_eq!((lo, hi), (DVec3::new(100.0, 100.0, 0.0), DVec3::new(110.0, 105.0, 0.0)));
+        // Text that says something still counts.
+        doc.entities.push(Entity::new(0, EntColor::ByLayer, Geom::Text(Box::new(Text::new("A".into(), DVec3::new(-50.0, 0.0, 0.0), 2.5, &st)))));
+        assert!(doc.bounds().unwrap().0.x < -49.0);
+    }
 }
