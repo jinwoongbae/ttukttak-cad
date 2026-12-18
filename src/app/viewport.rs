@@ -13,6 +13,63 @@ impl App {
         let aspect = rect.width().max(1.0) as f64 / rect.height().max(1.0) as f64;
         self.view_aspect = aspect;
 
+        self.camera_step(&ctx, now);
+
+        let Some(rs) = frame.wgpu_render_state() else {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "wgpu를 사용할 수 없습니다", FontId::default(), Color32::RED);
+            return;
+        };
+        let vp = self.viewport.get_or_insert_with(|| Viewport::new(&rs.device));
+        let key = (self.s.version, self.s.sel_version, ppp);
+        if self.uploaded != key {
+            vp.upload(&rs.device, &rs.queue, &self.s.doc, &self.s.cache, self.s.model_cache.as_ref(), &self.s.sel, ppp);
+            self.uploaded = key;
+        }
+
+        let navigating = self.navigate(ui, &resp, rect, aspect, now);
+
+        let normal = self.work_normal();
+        let proj = Projector::new(self.viewport.as_ref().unwrap().view_proj(&self.camera, aspect), DVec2::new(rect.min.x as f64, rect.min.y as f64), DVec2::new(rect.width() as f64, rect.height() as f64));
+        self.s.normal = normal;
+
+        let demo = self.demo_cursor.map(|(fx, fy)| rect.min + vec2(rect.width() * fx, rect.height() * fy));
+        let hover_pos = demo.or(resp.hover_pos()).filter(|_| !navigating);
+        let cursor = self.track_cursor(&proj, hover_pos, normal);
+        self.clicks(ui, &resp, &proj, cursor);
+
+        // --- GPU render
+        let top = self.overlay_lines(&proj, cursor);
+        let vp = self.viewport.as_mut().unwrap();
+        let recreated = vp.render(&rs.device, &rs.queue, &self.camera, size_px, ppp, self.grid, &top);
+        let view = vp.output_view().expect("rendered");
+        {
+            let mut renderer = rs.renderer.write();
+            match self.texture {
+                Some(id) if recreated => renderer.update_egui_texture_from_wgpu_texture(&rs.device, view, wgpu::FilterMode::Nearest, id),
+                Some(_) => {}
+                None => self.texture = Some(renderer.register_native_texture(&rs.device, view, wgpu::FilterMode::Nearest)),
+            }
+        }
+        let painter = ui.painter_at(rect);
+        painter.image(self.texture.unwrap(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+
+        // --- 2D overlays
+        self.draw_selection_marks(ui, &painter, &proj, hover_pos);
+        self.draw_cursor_marks(&ctx, &painter, &proj, rect, hover_pos, cursor, normal);
+        if self.s.block_edit.is_some() && crate::features::block::ui::edit_bar(ui, &mut self.s, rect) {
+            self.run("BASE");
+        }
+        if self.s.doc.entities.is_empty() && self.s.cmd.is_none() && self.s.block_edit.is_none() {
+            empty_notice(&painter, rect);
+        }
+        self.view_buttons(ui, rect, now);
+        if self.s.cmd.is_some() || hover_pos.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// A fit waiting for the view's size, and the animated move to a view.
+    fn camera_step(&mut self, ctx: &egui::Context, now: f64) {
         if self.fit_pending {
             self.camera = self.fitted(self.camera.clone());
             self.fit_pending = false;
@@ -26,19 +83,12 @@ impl App {
                 ctx.request_repaint();
             }
         }
+    }
 
-        let Some(rs) = frame.wgpu_render_state() else {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "wgpu를 사용할 수 없습니다", FontId::default(), Color32::RED);
-            return;
-        };
-        let vp = self.viewport.get_or_insert_with(|| Viewport::new(&rs.device));
-        let key = (self.s.version, self.s.sel_version, ppp);
-        if self.uploaded != key {
-            vp.upload(&rs.device, &rs.queue, &self.s.doc, &self.s.cache, self.s.model_cache.as_ref(), &self.s.sel, ppp);
-            self.uploaded = key;
-        }
-
-        // --- navigation
+    /// Middle drag pans, right drag (or Shift+middle) orbits, the wheel zooms
+    /// at the pointer; double-clicks fit, edit a text or open a block.
+    /// True while the view is being moved.
+    fn navigate(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect, aspect: f64, now: f64) -> bool {
         let shift = ui.input(|i| i.modifiers.shift);
         let navigating = resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary);
         if resp.dragged_by(egui::PointerButton::Middle) && !shift {
@@ -78,15 +128,12 @@ impl App {
                 _ => {}
             }
         }
+        navigating
+    }
 
-        let normal = self.work_normal();
-        let vp = self.viewport.as_mut().unwrap();
-        let proj = Projector::new(vp.view_proj(&self.camera, aspect), DVec2::new(rect.min.x as f64, rect.min.y as f64), DVec2::new(rect.width() as f64, rect.height() as f64));
-        self.s.normal = normal;
-
-        // --- cursor, snap, ortho
-        let demo = self.demo_cursor.map(|(fx, fy)| rect.min + vec2(rect.width() * fx, rect.height() * fy));
-        let hover_pos = demo.or(resp.hover_pos()).filter(|_| !navigating);
+    /// The point under the mouse on the work plane, with snaps and ortho;
+    /// also what is under it and which grip is hot.
+    fn track_cursor(&mut self, proj: &Projector, hover_pos: Option<Pos2>, normal: DVec3) -> Option<DVec3> {
         self.snap = None;
         self.hover = None;
         self.hot_grip = None;
@@ -127,8 +174,12 @@ impl App {
         self.cursor = cursor.or(self.cursor);
         self.s.cursor = cursor;
         self.s.hover = self.hover;
+        cursor
+    }
 
-        // --- clicks and selection window
+    /// Clicks and drags: points, picks, grips, selection by click or window,
+    /// right click as Enter.
+    fn clicks(&mut self, ui: &egui::Ui, resp: &egui::Response, proj: &Projector, cursor: Option<DVec3>) {
         let idle_or_selecting = self.s.cmd.is_none() || self.s.selecting;
         if resp.drag_started_by(egui::PointerButton::Primary) {
             if let (Some((e, k)), true) = (self.hot_grip, self.s.cmd.is_none()) {
@@ -175,8 +226,11 @@ impl App {
         if resp.clicked_by(egui::PointerButton::Secondary) {
             self.s.enter();
         }
+    }
 
-        // --- GPU render
+    /// Lines drawn over the drawing: the object under the mouse, what the
+    /// command works on, and its preview (trim in red, hatch in blue).
+    fn overlay_lines(&self, proj: &Projector, cursor: Option<DVec3>) -> Vec<WorldLine> {
         let mut top: Vec<WorldLine> = Vec::new();
         let push_geom = |g: &Geom, color: [f32; 4], width: f32, top: &mut Vec<WorldLine>| {
             for s in geom::strips(g) {
@@ -220,20 +274,11 @@ impl App {
                 push_geom(&g, color, width, &mut top);
             }
         }
-        let recreated = vp.render(&rs.device, &rs.queue, &self.camera, size_px, ppp, self.grid, &top);
-        let view = vp.output_view().expect("rendered");
-        {
-            let mut renderer = rs.renderer.write();
-            match self.texture {
-                Some(id) if recreated => renderer.update_egui_texture_from_wgpu_texture(&rs.device, view, wgpu::FilterMode::Nearest, id),
-                Some(_) => {}
-                None => self.texture = Some(renderer.register_native_texture(&rs.device, view, wgpu::FilterMode::Nearest)),
-            }
-        }
-        let painter = ui.painter_at(rect);
-        painter.image(self.texture.unwrap(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        top
+    }
 
-        // --- 2D overlays
+    /// Grips of the selection, and the selection window being dragged.
+    fn draw_selection_marks(&self, ui: &egui::Ui, painter: &egui::Painter, proj: &Projector, hover_pos: Option<Pos2>) {
         let to_pos = |q: DVec2| pos2(q.x as f32, q.y as f32);
         if self.s.cmd.is_none() {
             for &i in self.s.sel.iter().take(400) {
@@ -263,18 +308,25 @@ impl App {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, stroke), StrokeKind::Middle);
             }
         }
+    }
+
+    /// The snap marker, crosshair, distance and angle, the axis triad, and
+    /// the block's base point in the block editor.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cursor_marks(&self, ctx: &egui::Context, painter: &egui::Painter, proj: &Projector, rect: Rect, hover_pos: Option<Pos2>, cursor: Option<DVec3>, normal: DVec3) {
+        let to_pos = |q: DVec2| pos2(q.x as f32, q.y as f32);
         if let Some(sn) = self.snap
             && let Some(q) = proj.to_screen(sn.p)
         {
-            draw_snap_marker(&painter, to_pos(q), sn.kind);
+            draw_snap_marker(painter, to_pos(q), sn.kind);
             let label_pos = to_pos(q) + vec2(12.0, 12.0);
-            tooltip_box(&painter, label_pos, sn.kind.label(), theme::SNAP);
+            tooltip_box(painter, label_pos, sn.kind.label(), theme::SNAP);
         }
         if let Some(hp) = hover_pos {
             // The system's own crosshair: always where the mouse is, even
             // when a frame is late. Ours adds the guide lines and pick box.
             ctx.set_cursor_icon(CursorIcon::Crosshair);
-            draw_crosshair(&painter, rect, hp, self.s.wants_point());
+            draw_crosshair(painter, rect, hp, self.s.wants_point());
             // Dynamic input: distance and angle from the base point.
             if let (Some(b), Some(c)) = (self.s.base(), cursor)
                 && self.snap.is_none_or(|_| true)
@@ -284,10 +336,10 @@ impl App {
                 let ang = d.dot(ay).atan2(d.dot(ax)).to_degrees().rem_euclid(360.0);
                 let text = format!("{}  <  {}°", fmt(d.length()), fmt(ang));
                 let off = if self.snap.is_some() { vec2(16.0, 32.0) } else { vec2(18.0, 18.0) };
-                tooltip_box(&painter, hp + off, &text, theme::TEXT);
+                tooltip_box(painter, hp + off, &text, theme::TEXT);
             }
         }
-        draw_axis_triad(&painter, rect, &self.camera);
+        draw_axis_triad(painter, rect, &self.camera);
         if let Some(be) = &self.s.block_edit
             && let Some(q) = proj.to_screen(be.base)
         {
@@ -299,33 +351,25 @@ impl App {
             painter.circle_stroke(c, 5.0, Stroke::new(1.5, red));
             painter.text(c + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, "기준점", FontId::proportional(11.0), red);
         }
-        if self.s.block_edit.is_some() {
-            if crate::features::block::ui::edit_bar(ui, &mut self.s, rect) {
-                self.run("BASE");
-            }
-        }
-        if self.s.doc.entities.is_empty() && self.s.cmd.is_none() && self.s.block_edit.is_none() {
-            painter.text(
-                rect.center() + vec2(0.0, -10.0),
-                Align2::CENTER_CENTER,
-                "빈 도면입니다",
-                theme::title_font(20.0),
-                theme::TEXT_DIM.gamma_multiply(0.8),
-            );
-            painter.text(
-                rect.center() + vec2(0.0, 16.0),
-                Align2::CENTER_CENTER,
-                "위의 도구를 누르거나 명령을 입력해 그리기 시작하세요 · DXF 파일을 끌어다 놓으면 열립니다",
-                FontId::proportional(13.0),
-                theme::TEXT_DIM.gamma_multiply(0.7),
-            );
-        }
-        self.view_buttons(ui, rect, now);
-        if self.s.cmd.is_some() || hover_pos.is_some() {
-            ctx.request_repaint();
-        }
     }
+}
 
+/// "빈 도면입니다", and how to start.
+fn empty_notice(painter: &egui::Painter, rect: Rect) {
+        painter.text(
+            rect.center() + vec2(0.0, -10.0),
+            Align2::CENTER_CENTER,
+            "빈 도면입니다",
+            theme::title_font(20.0),
+            theme::TEXT_DIM.gamma_multiply(0.8),
+        );
+        painter.text(
+            rect.center() + vec2(0.0, 16.0),
+            Align2::CENTER_CENTER,
+            "위의 도구를 누르거나 명령을 입력해 그리기 시작하세요 · DXF 파일을 끌어다 놓으면 열립니다",
+            FontId::proportional(13.0),
+            theme::TEXT_DIM.gamma_multiply(0.7),
+        );
 }
 
 fn draw_crosshair(p: &egui::Painter, rect: Rect, at: Pos2, point_mode: bool) {
