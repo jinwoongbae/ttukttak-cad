@@ -1,16 +1,16 @@
 //! Main window: menu, ribbon, layer and property panels, command line,
 //! status bar and the interactive 3D viewport.
 
-use crate::camera::{Camera, Projection, StdView};
-use crate::doc::{Color, Document, EntColor, Geom};
-use crate::dxf::LoadReport;
-use crate::geom;
-use crate::pick::{self, Projector, Snap, SnapKind};
-use crate::render::{self, Viewport, WorldLine};
-use crate::session::{LogKind, Session};
-use crate::tools::{GripCmd, Op};
-use crate::ui::icons::{self, Icon};
-use crate::ui::theme;
+use crate::shared::lib::camera::{Camera, Projection, StdView};
+use crate::entities::drawing::model::{Color, Document, EntColor, Geom};
+use crate::entities::drawing::api::dxf::LoadReport;
+use crate::entities::drawing::geom;
+use crate::entities::drawing::pick::{self, Projector, Snap, SnapKind};
+use crate::entities::drawing::render::{self, Viewport, WorldLine};
+use crate::entities::session::{LogKind, Session};
+use crate::features::tools::{GripCmd, Op};
+use crate::shared::ui::icons::{self, Icon};
+use crate::shared::ui::theme;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
 use eframe::wgpu;
 use glam::{DVec2, DVec3};
@@ -208,8 +208,8 @@ impl App {
     // --- files ---------------------------------------------------------------
 
     fn open_path(&mut self, path: &Path) {
-        crate::text::set_drawing_dir(path.parent());
-        let result = crate::dwg::load_path(path);
+        crate::entities::drawing::text::set_drawing_dir(path.parent());
+        let result = crate::entities::drawing::api::dwg::load_path(path);
         match result {
             Ok((doc, report)) => {
                 let n = doc.entities.len();
@@ -273,7 +273,7 @@ impl App {
         // written over its original file.
         let lossy = !self.report.unsupported.is_empty();
         // DWG is read only: a drawing opened from one is saved as DXF.
-        let from_dwg = self.s.path.as_deref().is_some_and(crate::dwg::is_dwg);
+        let from_dwg = self.s.path.as_deref().is_some_and(crate::entities::drawing::api::dwg::is_dwg);
         let path = match (&self.s.path, save_as || lossy || from_dwg) {
             (Some(p), false) => Some(p.clone()),
             _ => {
@@ -287,7 +287,7 @@ impl App {
             }
         };
         let Some(path) = path else { return false };
-        match std::fs::write(&path, crate::dxf_r2000::write(&self.s.doc)) {
+        match std::fs::write(&path, crate::entities::drawing::api::dxf_r2000::write(&self.s.doc)) {
             Ok(()) => {
                 self.s.modified = false;
                 self.report = LoadReport::default();
@@ -309,7 +309,7 @@ impl App {
     fn export_r12(&mut self) {
         let name = self.s.path.as_ref().and_then(|p| p.file_stem()).map(|s| format!("{}_R12.dxf", s.to_string_lossy())).unwrap_or("도면_R12.dxf".into());
         let Some(path) = rfd::FileDialog::new().add_filter("도면 (DXF R12)", &["dxf"]).set_file_name(name).save_file() else { return };
-        match std::fs::write(&path, crate::dxf_write::write_r12(&self.s.doc)) {
+        match std::fs::write(&path, crate::entities::drawing::api::dxf_write::write_r12(&self.s.doc)) {
             Ok(()) => self.s.info(format!("R12로 내보냄: {} (해치·치수는 블록, 타원·스플라인은 폴리선으로 바뀜)", path.display())),
             Err(e) => self.s.error(format!("내보내기 실패: {e}")),
         }
@@ -356,7 +356,7 @@ impl App {
     fn run(&mut self, cmd: &str) {
         self.cmd_text.clear();
         // Images: pick the file in a dialog, then place it.
-        if crate::tools::by_name(cmd).is_some_and(|c| c.name() == "이미지") {
+        if crate::features::tools::by_name(cmd).is_some_and(|c| c.name() == "이미지") {
             let Some(p) = rfd::FileDialog::new().add_filter("이미지", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif"]).pick_file() else { return };
             self.s.start(cmd);
             self.s.submit(&p.to_string_lossy());
@@ -389,7 +389,7 @@ impl App {
                 return;
             }
             // Typed image commands also get the file dialog.
-            if crate::tools::by_name(t).is_some_and(|c| c.name() == "이미지") {
+            if crate::features::tools::by_name(t).is_some_and(|c| c.name() == "이미지") {
                 self.run(t);
                 return;
             }
@@ -615,7 +615,7 @@ impl App {
                     if let Some(lt) = linetype_button(ui, &self.s.doc, &layer.linetype) {
                         self.s.edit_doc(None, |d| {
                             d.ensure_linetype(&lt);
-                            d.layers[i].linetype = if crate::linetype::is_continuous(&lt) { String::new() } else { lt };
+                            d.layers[i].linetype = if crate::entities::drawing::linetype::is_continuous(&lt) { String::new() } else { lt };
                         });
                     }
                     let renaming = matches!(&self.renaming, Some((j, _)) if *j == i);
@@ -840,7 +840,7 @@ impl App {
                     None => ro(ui, "블록 이름", ins.block.name.clone()),
                 }
                 // Dynamic blocks: pick the visibility state.
-                let dynamic = if ins.block.vis.is_some() { Some((ins.block.clone(), Some(ins.state))) } else { ins.block.source.clone().map(|s| { let cur = crate::block::guess_state(&s, &ins.block); (s, cur) }) };
+                let dynamic = if ins.block.vis.is_some() { Some((ins.block.clone(), Some(ins.state))) } else { ins.block.source.clone().map(|s| { let cur = crate::entities::drawing::block::guess_state(&s, &ins.block); (s, cur) }) };
                 if let Some((src, cur)) = dynamic
                     && let Some(v) = src.vis.clone()
                 {
@@ -856,7 +856,7 @@ impl App {
                         && pick != cur
                     {
                         if !std::sync::Arc::ptr_eq(&ins.block, &src) {
-                            crate::block::switch_block(ins, src.clone());
+                            crate::entities::drawing::block::switch_block(ins, src.clone());
                         }
                         ins.state = k;
                         changed = Some(9_004);
@@ -940,7 +940,7 @@ impl App {
                 ro(ui, "꼭짓점", pts.len().to_string());
             }
             Geom::Tolerance(t) => {
-                use crate::tolerance::{SYMBOLS, first_row, set_first_row};
+                use crate::entities::drawing::tolerance::{SYMBOLS, first_row, set_first_row};
                 let (mut sym, mut tol, datums) = first_row(&t.text);
                 let mut datums = datums.join(" ");
                 let before = (sym, tol.clone(), datums.clone());
@@ -1056,7 +1056,7 @@ impl App {
                 }
             }
             Geom::Solid(s) => {
-                if s.kind == crate::doc::SolidKind::Region {
+                if s.kind == crate::entities::drawing::model::SolidKind::Region {
                     ro(ui, "면적", fmt(s.area()));
                 } else {
                     ro(ui, "부피", fmt(s.volume().abs()));
@@ -1105,15 +1105,15 @@ impl App {
                 ui.label("패턴");
                 let mut pick: Option<&'static str> = None;
                 egui::ComboBox::from_id_salt(("hatch_pat", i)).selected_text(&h.pattern).width(150.0).show_ui(ui, |ui| {
-                    for (name, desc) in crate::hatch::pattern_names() {
+                    for (name, desc) in crate::entities::drawing::hatch::pattern_names() {
                         if ui.selectable_label(h.pattern == name, format!("{name}  {desc}")).clicked() {
                             pick = Some(name);
                         }
                     }
                 });
                 if let Some(name) = pick {
-                    let nh = crate::hatch::new_hatch(h.loops.clone(), h.normal, name, h.scale, h.angle);
-                    **h = crate::doc::Hatch { origin: h.origin, ..nh };
+                    let nh = crate::entities::drawing::hatch::new_hatch(h.loops.clone(), h.normal, name, h.scale, h.angle);
+                    **h = crate::entities::drawing::model::Hatch { origin: h.origin, ..nh };
                     changed = Some(95);
                 }
                 ui.end_row();
@@ -1125,10 +1125,10 @@ impl App {
                     h.angle = a.to_radians();
                 }
                 ro(ui, "경계 수", h.loops.len().to_string());
-                ro(ui, "면적", fmt(crate::hatch::hatch_area(h)));
+                ro(ui, "면적", fmt(crate::entities::drawing::hatch::hatch_area(h)));
             }
             Geom::Dim(d) => {
-                ro(ui, "측정값", crate::dim::format_value(crate::dim::measurement(d)));
+                ro(ui, "측정값", crate::entities::drawing::dim::format_value(crate::entities::drawing::dim::measurement(d)));
                 ui.label("문자 대체");
                 if ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("비우면 측정값, <> = 측정값").desired_width(160.0)).changed() {
                     changed = Some(94);
@@ -1148,8 +1148,8 @@ impl App {
                 ui.label("");
                 ui.horizontal(|ui| {
                     for (bit, label, tip) in [
-                        (crate::doc::ATT_INVISIBLE, "숨김", "삽입한 블록에서 값을 표시하지 않음"),
-                        (crate::doc::ATT_CONSTANT, "고정", "값을 묻지 않고 기본값을 그대로 표시"),
+                        (crate::entities::drawing::model::ATT_INVISIBLE, "숨김", "삽입한 블록에서 값을 표시하지 않음"),
+                        (crate::entities::drawing::model::ATT_CONSTANT, "고정", "값을 묻지 않고 기본값을 그대로 표시"),
                     ] {
                         let mut on = a.flags & bit != 0;
                         if ui.checkbox(&mut on, label).on_hover_text(tip).changed() {
@@ -1177,7 +1177,7 @@ impl App {
                 }
                 ui.end_row();
                 ui.label("스타일");
-                let mut chosen: Option<crate::doc::TextStyle> = None;
+                let mut chosen: Option<crate::entities::drawing::model::TextStyle> = None;
                 egui::ComboBox::from_id_salt(("text_style", i)).selected_text(&t.style).width(150.0).show_ui(ui, |ui| {
                     for st in &self.s.doc.styles {
                         let label = if st.bigfont.is_empty() { format!("{}  ({})", st.name, st.font) } else { format!("{}  ({}, {})", st.name, st.font, st.bigfont) };
@@ -1214,7 +1214,7 @@ impl App {
                     }
                 });
                 ui.end_row();
-                let found = |f: &str| f.is_empty() || crate::text::font_available(f);
+                let found = |f: &str| f.is_empty() || crate::entities::drawing::text::font_available(f);
                 if !found(&t.font) || !found(&t.bigfont) {
                     ui.label("");
                     ui.label(egui::RichText::new("글꼴 파일이 없어 맑은 고딕으로 표시").color(theme::TEXT_DIM).size(11.5))
@@ -1395,7 +1395,7 @@ impl App {
             Some(c) => self.camera = c.clone(),
             None => {
                 // A sheet is flat: seen from above.
-                self.camera.set_view(crate::camera::StdView::Top);
+                self.camera.set_view(crate::shared::lib::camera::StdView::Top);
                 self.camera.projection = Projection::Ortho;
                 self.fit_pending = true;
             }
@@ -1563,7 +1563,7 @@ impl App {
                 let sp = resp.interact_pointer_pos().map(|p| DVec2::new(p.x as f64, p.y as f64));
                 let on = self.hover.zip(sp).and_then(|(i, sp)| pick::entity_distance(&self.s.doc, &self.s.cache, &proj, i, sp)).map(|(_, p)| p);
                 let at = on.or(cursor).unwrap_or(DVec3::ZERO);
-                self.s.feed(crate::tools::Input::Pick(self.hover, at));
+                self.s.feed(crate::features::tools::Input::Pick(self.hover, at));
             } else if let (Some((e, k)), true) = (self.hot_grip, self.s.cmd.is_none()) {
                 let from = geom::grips(&self.s.doc.entities[e].geom)[k];
                 self.s.start_cmd(Box::new(GripCmd { entity: e, grip: k, from }));
@@ -2186,7 +2186,7 @@ fn linetype_label(name: &str) -> String {
         "도면층별 (ByLayer)".into()
     } else if name.eq_ignore_ascii_case("BYBLOCK") {
         "블록별 (ByBlock)".into()
-    } else if crate::linetype::is_continuous(name) {
+    } else if crate::entities::drawing::linetype::is_continuous(name) {
         "실선 (Continuous)".into()
     } else {
         name.to_string()
@@ -2228,7 +2228,7 @@ fn linetype_sample(ui: &egui::Ui, r: egui::Rect, dashes: Option<&[f64]>, color: 
 
 /// The linetypes to choose from: the drawing's, then the built-in ones it
 /// does not have yet. Returns the name picked ("" = ByLayer).
-fn linetype_list(ui: &mut egui::Ui, doc: &crate::doc::Document, current: Option<&str>, with_by: bool) -> Option<String> {
+fn linetype_list(ui: &mut egui::Ui, doc: &crate::entities::drawing::model::Document, current: Option<&str>, with_by: bool) -> Option<String> {
     let mut items: Vec<(String, String, Option<Vec<f64>>)> = Vec::new();
     if with_by {
         items.push((String::new(), linetype_label(""), None));
@@ -2238,14 +2238,14 @@ fn linetype_list(ui: &mut egui::Ui, doc: &crate::doc::Document, current: Option<
     for lt in &doc.linetypes {
         items.push((lt.name.clone(), lt.name.clone(), Some(lt.dashes.clone())));
     }
-    for lt in crate::linetype::standard() {
+    for lt in crate::entities::drawing::linetype::standard() {
         if doc.linetype(&lt.name).is_none() {
             items.push((lt.name.clone(), lt.name.clone(), Some(lt.dashes.clone())));
         }
     }
     let mut picked = None;
     for (name, label, dashes) in items {
-        let desc = doc.linetype(&name).map(|l| l.desc.clone()).or_else(|| crate::linetype::standard().into_iter().find(|l| l.name.eq_ignore_ascii_case(&name)).map(|l| l.desc)).unwrap_or_default();
+        let desc = doc.linetype(&name).map(|l| l.desc.clone()).or_else(|| crate::entities::drawing::linetype::standard().into_iter().find(|l| l.name.eq_ignore_ascii_case(&name)).map(|l| l.desc)).unwrap_or_default();
         let on = current.is_some_and(|c| linetype_label(c).eq_ignore_ascii_case(&linetype_label(&name)));
         let r = ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(44.0, 14.0), Sense::hover());
@@ -2263,11 +2263,11 @@ fn linetype_list(ui: &mut egui::Ui, doc: &crate::doc::Document, current: Option<
 }
 
 /// A layer's linetype as a small sample that opens the list.
-fn linetype_button(ui: &mut egui::Ui, doc: &crate::doc::Document, current: &str) -> Option<String> {
+fn linetype_button(ui: &mut egui::Ui, doc: &crate::entities::drawing::model::Document, current: &str) -> Option<String> {
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::click());
     let col = if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
     linetype_sample(ui, r.shrink2(vec2(1.0, 0.0)), doc.linetype(current).map(|l| l.dashes.as_slice()), col);
-    let name = if crate::linetype::is_continuous(current) { "Continuous" } else { current };
+    let name = if crate::entities::drawing::linetype::is_continuous(current) { "Continuous" } else { current };
     let resp = resp.on_hover_text(format!("선 종류: {} (눌러서 바꾸기)", linetype_label(name)));
     let mut picked = None;
     egui::Popup::from_toggle_button_response(&resp).show(|ui| {

@@ -11,35 +11,18 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod acis;
 mod app;
-mod block;
-mod camera;
-mod doc;
-mod dim;
-mod dxf;
-mod dwg;
-mod linetype;
-mod metafile;
-mod ole;
-mod dxf_r2000;
-mod dxf_write;
-mod edit;
-mod geom;
-mod hatch;
-mod hangul;
-mod pick;
-mod proxy;
-mod render;
-mod session;
-mod solid;
-mod text;
-mod tolerance;
-mod tools;
-mod underlay;
-mod ui;
+mod entities;
+mod features;
+mod shared;
 
 use std::path::PathBuf;
+
+use entities::drawing::api::{dwg, dxf_r2000};
+use entities::drawing::{render, text};
+use entities::session;
+use features::tools;
+use shared::lib::camera;
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,7 +47,7 @@ fn main() -> Result<(), String> {
         viewport: vb
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true)
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()),
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"))).unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native("뚝딱캐드", options, Box::new(move |cc| {
@@ -97,7 +80,7 @@ fn shot_cmd(args: &[String]) -> Result<(), String> {
     let [input, output, rest @ ..] = args else {
         return Err("사용법: --shot <도면.dxf> <출력.png> [top|front|right|iso] [WxH]".into());
     };
-    crate::text::set_drawing_dir(std::path::Path::new(input).parent());
+    crate::entities::drawing::text::set_drawing_dir(std::path::Path::new(input).parent());
     let (doc, report) = dwg::load_path(std::path::Path::new(input)).map_err(|e| format!("{input}: {e}"))?;
     eprintln!("entities: {}, layers: {}, encoding: {}, unsupported: {:?}", doc.entities.len(), doc.layers.len(), report.encoding, report.unsupported);
     eprintln!("layouts: {:?}", doc.layouts.iter().map(|l| (l.name.as_str(), l.entities.len())).collect::<Vec<_>>());
@@ -126,7 +109,7 @@ fn script_cmd(args: &[String]) -> Result<(), String> {
             match parts.next() {
                 Some("open") => {
                     let p = parts.next().ok_or("#open 경로")?;
-                    crate::text::set_drawing_dir(std::path::Path::new(p).parent());
+                    crate::entities::drawing::text::set_drawing_dir(std::path::Path::new(p).parent());
                     let (doc, _) = dwg::load_path(std::path::Path::new(p))?;
                     s.set_document(doc, Some(p.into()));
                 }

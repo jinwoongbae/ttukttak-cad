@@ -4,7 +4,7 @@
 //! row, `^J` starts the next row, and `{\Fgdt;x}` is a symbol of the GDT
 //! font (AutoCAD's own, not ours to ship), drawn here as lines instead.
 
-use crate::doc::{Text, TextStyle, Tolerance, ocs_axes};
+use crate::entities::drawing::model::{Text, TextStyle, Tolerance, ocs_axes};
 use glam::{DVec2, DVec3};
 use std::f64::consts::{PI, TAU};
 
@@ -274,7 +274,7 @@ pub fn layout(t: &Tolerance) -> Layout {
                         let mut txt = Text::new(s.clone(), world(DVec2::new(cx, mid - h / 2.0)), h, &style);
                         txt.rotation = rotation;
                         txt.normal = n;
-                        let l = crate::text::layout(&txt);
+                        let l = crate::entities::drawing::text::layout(&txt);
                         let along: Vec<f64> = l.corners.iter().map(|p| (*p - t.pos).dot(x)).collect();
                         let w = along.iter().cloned().fold(f64::MIN, f64::max) - along.iter().cloned().fold(f64::MAX, f64::min);
                         text_strokes.extend(l.strokes);

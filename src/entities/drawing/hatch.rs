@@ -1,8 +1,8 @@
 //! Hatches: built-in patterns, pattern lines and fills, and finding the
 //! boundary around a clicked point.
 
-use crate::doc::{Document, Geom, Hatch, PatLine, ocs_axes};
-use crate::text::Layout;
+use crate::entities::drawing::model::{Document, Geom, Hatch, PatLine, ocs_axes};
+use crate::entities::drawing::text::Layout;
 use glam::{DVec2, DVec3};
 
 /// (name, Korean description, lines as in a .pat file:
@@ -248,7 +248,7 @@ fn plane_segments(doc: &Document, n: DVec3, z: f64, ax: DVec3, ay: DVec3) -> Vec
         if !matches!(e.geom, Geom::Line(..) | Geom::Arc { .. } | Geom::Circle { .. } | Geom::Polyline { .. } | Geom::Ellipse(_) | Geom::Spline(_)) {
             continue;
         }
-        for strip in crate::geom::strips(&e.geom) {
+        for strip in crate::entities::drawing::geom::strips(&e.geom) {
             let size = strip.iter().map(|x| x.distance(strip[0])).fold(0.0, f64::max).max(1e-9);
             // Only curves lying in the working plane.
             if strip.iter().any(|x| (x.dot(n) - z).abs() > size * 1e-6 + 1e-9) {
@@ -455,7 +455,7 @@ impl Regions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::{EntColor, Entity, PolyVertex};
+    use crate::entities::drawing::model::{EntColor, Entity, PolyVertex};
 
     fn square(x: f64, y: f64, s: f64) -> Geom {
         let pts = [(x, y), (x + s, y), (x + s, y + s), (x, y + s)];
