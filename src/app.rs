@@ -568,7 +568,7 @@ impl App {
     fn layer_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("레이어").strong().size(14.0));
+            ui.label(egui::RichText::new("레이어").font(theme::title_font(15.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, Icon::Plus, "새 레이어").clicked() {
                     let name = self.s.doc.new_layer_name();
@@ -652,7 +652,7 @@ impl App {
 
     fn properties_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("속성").strong().size(14.0));
+        ui.label(egui::RichText::new("속성").font(theme::title_font(15.0)));
         ui.add_space(2.0);
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1708,7 +1708,7 @@ impl App {
                 rect.center() + vec2(0.0, -10.0),
                 Align2::CENTER_CENTER,
                 "빈 도면입니다",
-                FontId::proportional(18.0),
+                theme::title_font(20.0),
                 theme::TEXT_DIM.gamma_multiply(0.8),
             );
             painter.text(
@@ -1744,7 +1744,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("블록 편집기").strong().color(Color32::from_rgb(240, 190, 100)));
+                            ui.label(egui::RichText::new("블록 편집기").font(theme::title_font(14.0)).color(Color32::from_rgb(240, 190, 100)));
                             ui.label(egui::RichText::new(&name).strong());
                             if changed {
                                 ui.label(egui::RichText::new("· 변경됨").color(theme::TEXT_DIM));
@@ -1823,7 +1823,7 @@ impl App {
             let mut ok = false;
             egui::Modal::new(egui::Id::unique("text_edit")).show(ctx, |ui| {
                 ui.set_width(420.0);
-                ui.label(egui::RichText::new("문자 편집").size(15.0).strong());
+                ui.label(egui::RichText::new("문자 편집").font(theme::title_font(16.0)));
                 ui.add_space(6.0);
                 let r = ui.add(egui::TextEdit::multiline(&mut text).desired_rows(4).desired_width(f32::INFINITY));
                 if !r.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {

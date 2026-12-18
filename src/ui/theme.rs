@@ -13,8 +13,17 @@ pub const TEXT_DIM: Color32 = Color32::from_rgb(140, 147, 158);
 pub const SNAP: Color32 = Color32::from_rgb(255, 196, 0);
 pub const ERROR: Color32 = Color32::from_rgb(255, 120, 110);
 
+/// The family for titles: 뚝딱체 Bold, the 뚝딱 series' own typeface.
+pub fn title_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(TITLE.into()))
+}
+
+const TITLE: &str = "ttukttak";
+
 /// Use Malgun Gothic (Windows' Korean UI font) when it is installed, so
-/// Hangul and Latin share one typeface.
+/// Hangul and Latin share one typeface. Titles use 뚝딱체 (built into the
+/// program: the 2,350 common Hangul syllables, Latin and punctuation;
+/// anything else falls back to the UI font).
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let candidates = [
@@ -31,6 +40,13 @@ fn load_fonts(ctx: &egui::Context) {
             break;
         }
     }
+    fonts.font_data.insert(
+        TITLE.into(),
+        Arc::new(FontData::from_static(include_bytes!("../../assets/brand/fonts/Ttukttak-Bold-ui.ttf"))),
+    );
+    let mut title = vec![TITLE.to_string()];
+    title.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(FontFamily::Name(TITLE.into()), title);
     ctx.set_fonts(fonts);
 }
 
@@ -70,7 +86,7 @@ pub fn apply(ctx: &egui::Context) {
             (TextStyle::Small, FontId::proportional(11.5)),
             (TextStyle::Body, FontId::proportional(13.5)),
             (TextStyle::Button, FontId::proportional(13.5)),
-            (TextStyle::Heading, FontId::proportional(15.0)),
+            (TextStyle::Heading, title_font(16.0)),
             (TextStyle::Monospace, FontId::monospace(13.0)),
         ]
         .into();
