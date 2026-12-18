@@ -136,5 +136,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = "Windows 설치 파일과 압축 파일입니다.`n`nCode signing policy: https://github.com/$env:GITHUB_REPOSITORY/blob/main/CODE_SIGNING_POLICY.md — Free code signing provided by SignPath.io (https://about.signpath.io), certificate by SignPath Foundation (https://signpath.org).`n`nDWG 변환에 쓰는 LibreDWG 0.15 (GPL-3.0) 소스: https://github.com/LibreDWG/libredwg/releases/download/0.15/libredwg-0.15.tar.xz"
+          $notes = "Windows 설치 파일과 압축 파일입니다.`n`nDWG 변환에 쓰는 LibreDWG 0.15 (GPL-3.0) 소스: https://github.com/LibreDWG/libredwg/releases/download/0.15/libredwg-0.15.tar.xz"
           gh release create $env:GITHUB_REF_NAME dist/*.zip dist/*-setup.exe --title "뚝딱캐드 $env:GITHUB_REF_NAME" --notes $notes
