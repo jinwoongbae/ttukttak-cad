@@ -83,10 +83,12 @@ const SOLID: &[Tool] = &[
 /// Standard colours offered in the colour pickers.
 const STD_COLORS: &[(u8, &str)] = &[(1, "빨강"), (2, "노랑"), (3, "초록"), (4, "하늘"), (5, "파랑"), (6, "자홍"), (7, "흰색"), (8, "회색"), (9, "밝은 회색")];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Pending {
     New,
     Open,
+    /// A drawing dropped onto the window.
+    OpenPath(PathBuf),
     Close,
 }
 
@@ -115,6 +117,8 @@ pub struct App {
     hot_grip: Option<(usize, usize)>,
     grip_dragging: bool,
     pending: Option<Pending>,
+    /// A drawing that could not be opened: its file name and why.
+    open_error: Option<(String, String)>,
     close_confirmed: bool,
     show_help: bool,
     renaming: Option<(usize, String)>,
@@ -182,6 +186,7 @@ impl App {
             hot_grip: None,
             grip_dragging: false,
             pending: None,
+            open_error: None,
             close_confirmed: false,
             show_help: false,
             renaming: None,
@@ -219,7 +224,13 @@ impl App {
                 self.camera.set_view(StdView::Top);
                 self.fit_pending = true;
             }
-            Err(e) => self.s.error(format!("열기 실패: {e}")),
+            Err(e) => {
+                // Said in a dialog too: with only the line below, the drawing
+                // left on screen (often the empty new one) looks like the file.
+                self.s.error(format!("열기 실패: {}: {e}", path.display()));
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                self.open_error = Some((name, e));
+            }
         }
     }
 
@@ -246,6 +257,7 @@ impl App {
                     self.open_path(&p);
                 }
             }
+            Pending::OpenPath(p) => self.open_path(&p),
             Pending::Close => self.close_confirmed = true,
         }
     }
@@ -1266,7 +1278,7 @@ impl App {
                     .frame(egui::Frame::NONE),
             );
             // Typing anywhere goes to the command line, as in AutoCAD.
-            if ui.ctx().memory(|m| m.focused().is_none()) && self.pending.is_none() && self.renaming.is_none() && self.text_edit.is_none() {
+            if ui.ctx().memory(|m| m.focused().is_none()) && self.pending.is_none() && self.open_error.is_none() && self.renaming.is_none() && self.text_edit.is_none() {
                 resp.request_focus();
             }
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1841,7 +1853,7 @@ impl App {
                 self.text_edit = Some((i, text));
             }
         }
-        if let Some(what) = self.pending {
+        if let Some(what) = self.pending.clone() {
             let mut choice: Option<u8> = None;
             egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
                 ui.set_width(360.0);
@@ -1875,6 +1887,22 @@ impl App {
                 }
                 Some(_) => self.pending = None,
                 None => {}
+            }
+        }
+        if let Some((name, why)) = &self.open_error {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("open_error")).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.heading("도면을 열 수 없습니다");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(name).strong());
+                ui.add_space(4.0);
+                ui.label(why);
+                ui.add_space(12.0);
+                ok = ui.add(egui::Button::new("확인").fill(theme::ACCENT_DIM)).clicked() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
+            });
+            if ok {
+                self.open_error = None;
             }
         }
         if self.show_help {
@@ -1970,7 +1998,7 @@ impl App {
         if consume(Modifiers::NONE, Key::F8) {
             self.ortho = !self.ortho;
         }
-        if self.pending.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.pending.is_none() && self.open_error.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.cmd_text.clear();
             self.window_start = None;
             self.grip_dragging = false;
@@ -2021,8 +2049,10 @@ impl eframe::App for App {
 
         // Drag-and-drop a file onto the window.
         let dropped: Option<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| Some(f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())));
-        if let Some(p) = dropped {
-            self.open_path(&p);
+        // Unsaved changes ask first, as with File > Open; while that question
+        // is up, another drop is ignored.
+        if let Some(p) = dropped.filter(|_| self.pending.is_none()) {
+            self.request(Pending::OpenPath(p));
         }
         // Closing with unsaved changes asks first.
         if ctx.input(|i| i.viewport().close_requested()) && (self.s.modified || self.s.block_edit_changed()) && !self.close_confirmed {
