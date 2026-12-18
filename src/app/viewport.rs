@@ -69,7 +69,7 @@ impl App {
             && let Some(i) = self.hover
         {
             match &self.s.doc.entities[i].geom {
-                Geom::Text(t) => self.text_edit = Some((i, t.text.clone())),
+                Geom::Text(t) => self.text_edit.open(i, t.text.clone()),
                 Geom::Insert(ins) if !ins.block.name.starts_with('*') => {
                     let name = ins.block.name.clone();
                     self.s.begin_block_edit(&name);
@@ -300,7 +300,9 @@ impl App {
             painter.text(c + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, "기준점", FontId::proportional(11.0), red);
         }
         if self.s.block_edit.is_some() {
-            self.block_edit_bar(ui, rect);
+            if crate::features::block::ui::edit_bar(ui, &mut self.s, rect) {
+                self.run("BASE");
+            }
         }
         if self.s.doc.entities.is_empty() && self.s.cmd.is_none() && self.s.block_edit.is_none() {
             painter.text(
@@ -324,50 +326,6 @@ impl App {
         }
     }
 
-    /// The bar shown while a block is open: its name, save and cancel.
-    pub(super) fn block_edit_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let Some(be) = &self.s.block_edit else { return };
-        let name = be.block.name.clone();
-        let changed = self.s.block_edit_changed();
-        let mut close: Option<bool> = None;
-        let mut base = false;
-        egui::Area::new(egui::Id::unique("block_edit_bar"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(rect.center_top() + vec2(0.0, 8.0))
-            .pivot(Align2::CENTER_TOP)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(48, 38, 24, 240))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(230, 170, 70)))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("블록 편집기").font(theme::title_font(14.0)).color(Color32::from_rgb(240, 190, 100)));
-                            ui.label(egui::RichText::new(&name).strong());
-                            if changed {
-                                ui.label(egui::RichText::new("· 변경됨").color(theme::TEXT_DIM));
-                            }
-                            ui.add_space(8.0);
-                            if ui.button("기준점").on_hover_text("블록의 기준점 바꾸기 (BASE). 기존 삽입은 제자리에 남습니다").clicked() {
-                                base = true;
-                            }
-                            if ui.button("저장하고 닫기").on_hover_text("블록 정의를 바꾸고 모든 삽입에 반영 (BC)").clicked() {
-                                close = Some(true);
-                            }
-                            if ui.button("취소").on_hover_text("바꾼 내용을 버리고 닫기").clicked() {
-                                close = Some(false);
-                            }
-                        });
-                    });
-            });
-        if let Some(save) = close {
-            self.s.end_block_edit(save);
-        }
-        if base {
-            self.run("BASE");
-        }
-    }
 }
 
 fn draw_crosshair(p: &egui::Painter, rect: Rect, at: Pos2, point_mode: bool) {

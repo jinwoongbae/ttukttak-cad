@@ -1,3 +1,4 @@
-//! Blocks: defining, inserting, attributes, the base point, the block editor, exploding.
+//! Blocks: their commands (`model`) and the block editor's bar (`ui`).
 
 pub mod model;
+pub mod ui;

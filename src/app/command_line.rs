@@ -95,7 +95,7 @@ impl App {
                     .frame(egui::Frame::NONE),
             );
             // Typing anywhere goes to the command line, as in AutoCAD.
-            if ui.ctx().memory(|m| m.focused().is_none()) && self.pending.is_none() && self.open_error.is_none() && self.renaming.is_none() && self.text_edit.is_none() {
+            if ui.ctx().memory(|m| m.focused().is_none()) && self.pending.is_none() && self.open_error.is_none() && self.renaming.is_none() && !self.text_edit.is_open() {
                 resp.request_focus();
             }
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));

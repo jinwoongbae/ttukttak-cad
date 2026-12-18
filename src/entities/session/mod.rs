@@ -145,50 +145,6 @@ impl Session {
         }
     }
 
-    /// Adds an empty sheet after the others; returns its index.
-    pub fn add_layout(&mut self) -> usize {
-        let name = self.doc.new_layout_name();
-        let order = self.doc.layouts.iter().map(|l| l.order).max().unwrap_or(0) + 1;
-        self.edit_doc(None, |d| d.layouts.push(crate::entities::drawing::model::Layout { name, order, entities: Vec::new(), limits: None }));
-        self.info(format!("배치를 추가했습니다: {}", self.doc.layouts.last().unwrap().name));
-        self.doc.layouts.len() - 1
-    }
-
-    /// Renames sheet `k`; refused when another sheet has the name.
-    pub fn rename_layout(&mut self, k: usize, name: &str) -> bool {
-        let name = name.trim();
-        if name.is_empty() || k >= self.doc.layouts.len() {
-            return false;
-        }
-        if name.eq_ignore_ascii_case("Model") || name == "모형" || self.doc.layouts.iter().enumerate().any(|(j, l)| j != k && l.name.eq_ignore_ascii_case(name)) {
-            self.error(format!("이미 있는 이름입니다: {name}"));
-            return false;
-        }
-        let name = name.to_string();
-        self.edit_doc(None, |d| d.layouts[k].name = name);
-        true
-    }
-
-    /// Deletes sheet `k` with everything on it; shows the model if it was shown.
-    pub fn delete_layout(&mut self, k: usize) {
-        if k >= self.doc.layouts.len() || self.block_edit.is_some() {
-            return;
-        }
-        if self.doc.space == Some(k) {
-            self.set_space(None);
-        }
-        let name = self.doc.layouts[k].name.clone();
-        self.edit_doc(None, |d| {
-            d.layouts.remove(k);
-            if let Some(j) = d.space
-                && j > k
-            {
-                d.space = Some(j - 1);
-            }
-        });
-        self.info(format!("배치를 지웠습니다: {name}"));
-    }
-
     /// Shows model space (`None`) or sheet `k`. Not an edit: it is not undone.
     pub fn set_space(&mut self, to: Option<usize>) {
         if self.block_edit.is_some() || to == self.doc.space {

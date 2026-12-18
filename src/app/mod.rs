@@ -3,6 +3,7 @@
 
 pub mod commands;
 mod command_line;
+mod dialogs;
 mod files;
 mod ribbon;
 mod status_bar;
@@ -18,7 +19,6 @@ use crate::entities::drawing::geom;
 use crate::entities::drawing::pick::{self, Projector, Snap, SnapKind};
 use crate::entities::drawing::render::{self, Viewport, WorldLine};
 use crate::entities::session::{LogKind, Session};
-use crate::entities::session::command::Op;
 use crate::features::modify::model::GripCmd;
 use crate::shared::ui::icons::Icon;
 use crate::shared::ui::theme;
@@ -73,7 +73,7 @@ pub struct App {
     show_help: bool,
     renaming: Option<(usize, String)>,
     /// A sheet tab being renamed.
-    renaming_layout: Option<(usize, String)>,
+    sheets: crate::features::layout::ui::SheetTabs,
     title: String,
     /// Development aid: a fixed cursor position (fractions of the
     /// viewport) used when the real pointer is elsewhere.
@@ -81,7 +81,7 @@ pub struct App {
     /// The drawing's view while a block is open in the block editor.
     outer_camera: Option<Camera>,
     /// Text being edited in the editor window: (entity, contents).
-    text_edit: Option<(usize, String)>,
+    text_edit: crate::features::text::ui::TextEditor,
     /// `--capture`: save a frame here, then quit.
     pub capture: Option<PathBuf>,
     frames: u32,
@@ -100,6 +100,12 @@ impl App {
                 } else if let Some(k) = line.strip_prefix("#sheet ").and_then(|k| k.trim().parse::<usize>().ok()) {
                     // `#sheet N`: show the N-th layout (from 1).
                     self.s.set_space(Some(k.saturating_sub(1)));
+                } else if let Some(i) = line.strip_prefix("#edit ").and_then(|i| i.trim().parse::<usize>().ok()) {
+                    // `#edit N`: the words of text object N, in its window.
+                    if let Some(Geom::Text(t)) = self.s.doc.entities.get(i).map(|e| &e.geom) {
+                        let text = t.text.clone();
+                        self.text_edit.open(i, text);
+                    }
                 } else if line.starts_with('#') {
                     continue;
                 } else {
@@ -140,11 +146,11 @@ impl App {
             close_confirmed: false,
             show_help: false,
             renaming: None,
-            renaming_layout: None,
+            sheets: Default::default(),
             title: String::new(),
             demo_cursor: None,
             outer_camera: None,
-            text_edit: None,
+            text_edit: Default::default(),
             capture: None,
             frames: 0,
         };

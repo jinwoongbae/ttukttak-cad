@@ -74,7 +74,7 @@ fn sheets_made_renamed_and_deleted() {
     // A viewport only on a sheet.
     run(&mut s, &["MVIEW", "0,0", "100,100"]);
     assert_eq!(s.doc.entities.len(), 1);
-    let k = s.add_layout();
+    let k = crate::features::layout::model::add(&mut s);
     assert_eq!(s.doc.layouts[k].name, "배치1");
     s.set_space(Some(k));
     assert!(s.doc.entities.is_empty() && s.model_cache.is_some());
@@ -86,10 +86,10 @@ fn sheets_made_renamed_and_deleted() {
         let got = m.transform_point3(p).truncate();
         assert!(got.distance(q.truncate()) < 3.0, "{p} → {got}");
     }
-    assert!(s.rename_layout(k, "평면도"));
-    let k2 = s.add_layout();
-    assert!(!s.rename_layout(k2, "평면도"), "names are unique");
-    s.delete_layout(k);
+    assert!(crate::features::layout::model::rename(&mut s, k, "평면도"));
+    let k2 = crate::features::layout::model::add(&mut s);
+    assert!(!crate::features::layout::model::rename(&mut s, k2, "평면도"), "names are unique");
+    crate::features::layout::model::delete(&mut s, k);
     assert_eq!(s.doc.space, None, "back to the model");
     assert_eq!(s.doc.layouts.len(), 1);
     assert_eq!(s.doc.entities.len(), 1);
