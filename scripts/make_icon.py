@@ -20,12 +20,9 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
-# The program code is set in Noto Sans KR Bold. This repository does not
-# carry it; ttukttak-doc does (third_party/fonts), so check that out next
-# to this one, or put the font in third_party/fonts here.
-FONT = next((p for p in (ROOT / "third_party" / "fonts" / "NotoSansKR-Bold.otf",
-                         ROOT.parent / "ttukttak-doc" / "third_party" / "fonts" / "NotoSansKR-Bold.otf")
-             if p.exists()), None)
+# The program code is set in Noto Sans KR Bold, cut down to A-Z, 0-9 and
+# space (SIL Open Font License, assets/brand/fonts/OFL.txt).
+FONT = ROOT / "assets" / "brand" / "fonts" / "NotoSansKR-Bold-icon.otf"
 S = 1024  # design size; everything is drawn 4x and scaled down
 SS = 4
 
@@ -119,8 +116,6 @@ def icon(colour, code, size):
 
 
 def main():
-    if FONT is None:
-        raise SystemExit("NotoSansKR-Bold.otf를 찾지 못했습니다: ttukttak-doc을 옆에 두거나 third_party/fonts에 넣어 주세요.")
     brand = ROOT / "assets" / "brand"
     brand.mkdir(parents=True, exist_ok=True)
     for name, (colour, code) in PROGRAMS.items():
