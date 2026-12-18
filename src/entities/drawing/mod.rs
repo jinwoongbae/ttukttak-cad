@@ -13,4 +13,5 @@ pub mod render;
 pub mod solid;
 pub mod text;
 pub mod tolerance;
+pub mod ui;
 pub mod underlay;

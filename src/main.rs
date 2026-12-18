@@ -15,6 +15,7 @@ mod app;
 mod entities;
 mod features;
 mod shared;
+mod widgets;
 
 use std::path::PathBuf;
 
