@@ -1,4 +1,6 @@
-Copyright 2026 The Ttukttak Project Authors (뚝딱체, Ttukttak)
+Copyright 2026 The Ttukttak Project Authors (뚝딱체, Ttukttak).
+Based on SUIT, Copyright (c) 2022, SUNN (http://sun.fo/suit),
+with Reserved Font Name SUIT.
 
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.
