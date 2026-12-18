@@ -72,6 +72,9 @@ impl Command for ImageCmd {
     fn name(&self) -> &'static str {
         "이미지"
     }
+    fn file_first(&self) -> Option<(&'static str, &'static [&'static str])> {
+        Some(("이미지", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif"]))
+    }
     fn prompt(&self) -> String {
         match (&self.file, self.at) {
             (None, _) => "이미지 파일 경로 (PNG, JPG, BMP, TIF, GIF):".into(),

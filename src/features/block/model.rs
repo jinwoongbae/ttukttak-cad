@@ -320,6 +320,9 @@ impl Command for BEditCmd {
     fn name(&self) -> &'static str {
         "블록 편집"
     }
+    fn block_editor(&self) -> Option<BlockEditor> {
+        Some(BlockEditor::Opens)
+    }
     fn prompt(&self) -> String {
         let last = LAST_BLOCK.lock().unwrap().clone();
         if last.is_empty() { "편집할 블록 이름 (? = 목록)".into() } else { format!("편집할 블록 이름 (? = 목록) <{last}>") }
@@ -353,6 +356,9 @@ pub struct BCloseCmd;
 impl Command for BCloseCmd {
     fn name(&self) -> &'static str {
         "블록 닫기"
+    }
+    fn block_editor(&self) -> Option<BlockEditor> {
+        Some(BlockEditor::Closes)
     }
     fn prompt(&self) -> String {
         "변경 내용을 블록에 저장할까요? [예(Y)/아니오(N)] <Y>".into()

@@ -71,7 +71,7 @@ pub struct App {
     open_error: Option<(String, String)>,
     close_confirmed: bool,
     show_help: bool,
-    renaming: Option<(usize, String)>,
+    layers: crate::widgets::layer_panel::LayerPanel,
     /// A sheet tab being renamed.
     sheets: crate::features::layout::ui::SheetTabs,
     title: String,
@@ -145,7 +145,7 @@ impl App {
             open_error: None,
             close_confirmed: false,
             show_help: false,
-            renaming: None,
+            layers: Default::default(),
             sheets: Default::default(),
             title: String::new(),
             demo_cursor: None,
@@ -239,7 +239,7 @@ impl eframe::App for App {
         egui::Panel::top("ribbon").frame(bar(theme::PANEL).stroke(Stroke::new(1.0, theme::BORDER))).show(ui, |ui| self.ribbon(ui, now));
         egui::Panel::bottom("status").frame(bar(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("cmdline").frame(bar(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 2))).show(ui, |ui| self.command_line(ui, now));
-        egui::Panel::left("layers").resizable(true).default_size(230.0).frame(bar(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| crate::widgets::layer_panel::show(ui, &mut self.s, &mut self.renaming));
+        egui::Panel::left("layers").resizable(true).default_size(230.0).frame(bar(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| self.layers.show(ui, &mut self.s));
         egui::Panel::right("props").resizable(true).default_size(260.0).frame(bar(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| crate::widgets::properties::show(ui, &mut self.s, self.camera.view_height));
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui, frame, now));
         self.dialogs(&ctx);

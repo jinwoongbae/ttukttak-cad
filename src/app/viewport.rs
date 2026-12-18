@@ -1,6 +1,7 @@
 //! The drawing area: drawing, the cursor, snaps, grips, the block editor bar.
 
 use super::*;
+use crate::entities::session::command::PreviewLook;
 
 impl App {
     pub(super) fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, now: f64) {
@@ -131,8 +132,7 @@ impl App {
         let idle_or_selecting = self.s.cmd.is_none() || self.s.selecting;
         if resp.drag_started_by(egui::PointerButton::Primary) {
             if let (Some((e, k)), true) = (self.hot_grip, self.s.cmd.is_none()) {
-                let from = geom::grips(&self.s.doc.entities[e].geom)[k];
-                self.s.start_cmd(Box::new(GripCmd { entity: e, grip: k, from }));
+                self.s.start_cmd(Box::new(GripCmd::new(&self.s.doc, e, k)));
                 self.grip_dragging = true;
             } else if idle_or_selecting {
                 self.window_start = ui.input(|i| i.pointer.press_origin());
@@ -164,8 +164,7 @@ impl App {
                 let at = on.or(cursor).unwrap_or(DVec3::ZERO);
                 self.s.feed(crate::entities::session::command::Input::Pick(self.hover, at));
             } else if let (Some((e, k)), true) = (self.hot_grip, self.s.cmd.is_none()) {
-                let from = geom::grips(&self.s.doc.entities[e].geom)[k];
-                self.s.start_cmd(Box::new(GripCmd { entity: e, grip: k, from }));
+                self.s.start_cmd(Box::new(GripCmd::new(&self.s.doc, e, k)));
             } else if let Some(h) = self.hover {
                 let remove = ui.input(|i| i.modifiers.shift);
                 self.s.select([h], remove);
@@ -193,8 +192,9 @@ impl App {
             }
         };
         // Trim shows only the piece that will go, in red.
-        let trimming = self.s.active_name() == Some("자르기");
-        let hatching = self.s.active_name() == Some("해치");
+        let look = self.s.preview_look();
+        let trimming = look == PreviewLook::Removes;
+        let hatching = look == PreviewLook::Fills;
         if let Some(h) = self.hover
             && !self.s.sel.contains(&h)
             && !trimming

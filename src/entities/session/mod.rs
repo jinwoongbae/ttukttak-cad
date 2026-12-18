@@ -420,13 +420,13 @@ impl Session {
         // Korean IME left on: "ㅣ" means L, "채" means CO, and so on.
         let found = (self.commands)(name).or_else(|| crate::shared::lib::hangul::to_keys(name).and_then(|k| (self.commands)(&k)));
         match found {
-            Some(c) if c.name() == "블록 편집" && self.selected_insert().is_some() => {
+            Some(c) if c.block_editor() == Some(command::BlockEditor::Opens) && self.selected_insert().is_some() => {
                 // A selected insert says which block.
                 self.last_cmd = Some(name.to_string());
                 let b = self.selected_insert().unwrap();
                 self.begin_block_edit(&b)
             }
-            Some(c) if c.name() == "블록 닫기" && self.block_edit.is_none() => {
+            Some(c) if c.block_editor() == Some(command::BlockEditor::Closes) && self.block_edit.is_none() => {
                 self.error("블록 편집기가 열려 있지 않습니다.");
                 false
             }
@@ -644,6 +644,11 @@ impl Session {
 
     pub fn wants_pick(&self) -> bool {
         self.cmd.as_ref().is_some_and(|c| c.wants_pick()) && !self.selecting
+    }
+
+    /// How the running command's preview is drawn.
+    pub fn preview_look(&self) -> command::PreviewLook {
+        self.cmd.as_ref().map(|c| c.preview_look()).unwrap_or_default()
     }
 
     pub fn active_name(&self) -> Option<&'static str> {

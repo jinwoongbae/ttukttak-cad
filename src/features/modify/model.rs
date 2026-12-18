@@ -1,6 +1,6 @@
 //! Changing what is there: move/copy/rotate/scale/mirror, erase, offset, trim/extend, fillet/chamfer, grips, explode.
 
-use crate::entities::drawing::model::{EntColor, Entity, Geom};
+use crate::entities::drawing::model::{Document, EntColor, Entity, Geom};
 use crate::entities::drawing::geom;
 use glam::{DMat4, DVec3};
 use crate::entities::session::command::*;
@@ -249,6 +249,13 @@ pub struct GripCmd {
     pub from: DVec3,
 }
 
+impl GripCmd {
+    /// Dragging grip `grip` of object `entity` (from where it is now).
+    pub fn new(doc: &Document, entity: usize, grip: usize) -> Self {
+        GripCmd { entity, grip, from: geom::grips(&doc.entities[entity].geom)[grip] }
+    }
+}
+
 impl Command for GripCmd {
     fn name(&self) -> &'static str {
         "그립 편집"
@@ -292,6 +299,9 @@ impl TrimCmd {
 impl Command for TrimCmd {
     fn name(&self) -> &'static str {
         if self.extend { "연장" } else { "자르기" }
+    }
+    fn preview_look(&self) -> PreviewLook {
+        if self.extend { PreviewLook::Plain } else { PreviewLook::Removes }
     }
     fn prompt(&self) -> String {
         if self.extend { "연장할 객체의 끝 쪽을 클릭 <Enter: 끝>".into() } else { "자를 부분을 클릭 <Enter: 끝>".into() }

@@ -57,6 +57,26 @@ impl Ctx<'_> {
     }
 }
 
+/// How a command's preview is drawn over the drawing.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewLook {
+    #[default]
+    Plain,
+    /// What will be taken away (red); the object under the cursor is not lit.
+    Removes,
+    /// An area being filled.
+    Fills,
+}
+
+/// A command's part in the block editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockEditor {
+    /// Opens it (on the selected insert's block when there is one).
+    Opens,
+    /// Closes it; nothing to do when none is open.
+    Closes,
+}
+
 pub trait Command {
     fn name(&self) -> &'static str;
     fn prompt(&self) -> String;
@@ -96,6 +116,17 @@ pub trait Command {
     /// Entity indices the command is working on (highlighted).
     fn working_set(&self) -> &[usize] {
         &[]
+    }
+    fn preview_look(&self) -> PreviewLook {
+        PreviewLook::Plain
+    }
+    fn block_editor(&self) -> Option<BlockEditor> {
+        None
+    }
+    /// It starts from a file the user picks first: what to call the kind of
+    /// file, and its extensions (the path is then typed in as text).
+    fn file_first(&self) -> Option<(&'static str, &'static [&'static str])> {
+        None
     }
 }
 

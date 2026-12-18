@@ -93,7 +93,7 @@ src/
               (명령은 model, 그 기능의 화면은 ui: 문자 고치기 창, 블록 편집기 막대, 배치 탭)
   entities/   drawing (모델, 기하, 문자·치수·해치·블록·솔리드, 그리기, 고르기, 색·선 종류 고르기 ui,
               api: dxf·dwg·acis·ole·metafile·proxy 읽고 쓰기)
-              session (선택, 되돌리기, 실행 중인 명령, 명령의 틀 command)
+              session (선택, 되돌리기, 실행 중인 명령, 명령의 틀 command: 미리보기 모양·블록 편집기·파일 먼저 같은 성질도 명령이 알림)
   shared/     ui (테마, 아이콘, 버튼) · lib (카메라, 한글 자판, 숫자 쓰기)
 ```
 

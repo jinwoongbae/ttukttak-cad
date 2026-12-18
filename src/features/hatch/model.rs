@@ -52,6 +52,9 @@ impl Command for HatchCmd {
     fn name(&self) -> &'static str {
         "해치"
     }
+    fn preview_look(&self) -> PreviewLook {
+        PreviewLook::Fills
+    }
     fn prompt(&self) -> String {
         let (p, s, a) = {
             let h = HATCH.lock().unwrap();

@@ -6,8 +6,8 @@ impl App {
     pub(super) fn run(&mut self, cmd: &str) {
         self.cmd_text.clear();
         // Images: pick the file in a dialog, then place it.
-        if commands::by_name(cmd).is_some_and(|c| c.name() == "이미지") {
-            let Some(p) = rfd::FileDialog::new().add_filter("이미지", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif"]).pick_file() else { return };
+        if let Some((what, exts)) = commands::by_name(cmd).and_then(|c| c.file_first()) {
+            let Some(p) = rfd::FileDialog::new().add_filter(what, exts).pick_file() else { return };
             self.s.start(cmd);
             self.s.submit(&p.to_string_lossy());
             return;
@@ -38,8 +38,8 @@ impl App {
                 }
                 return;
             }
-            // Typed image commands also get the file dialog.
-            if commands::by_name(t).is_some_and(|c| c.name() == "이미지") {
+            // Typed commands that start from a file also get the dialog.
+            if commands::by_name(t).is_some_and(|c| c.file_first().is_some()) {
                 self.run(t);
                 return;
             }
@@ -95,7 +95,7 @@ impl App {
                     .frame(egui::Frame::NONE),
             );
             // Typing anywhere goes to the command line, as in AutoCAD.
-            if ui.ctx().memory(|m| m.focused().is_none()) && self.pending.is_none() && self.open_error.is_none() && self.renaming.is_none() && !self.text_edit.is_open() {
+            if ui.ctx().memory(|m| m.focused().is_none()) && self.pending.is_none() && self.open_error.is_none() && !self.layers.is_renaming() && !self.text_edit.is_open() {
                 resp.request_focus();
             }
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -110,7 +110,7 @@ impl App {
     }
 
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context, now: f64) {
-        let typing_elsewhere = self.renaming.is_some() || ctx.memory(|m| m.focused().is_some_and(|f| f != egui::Id::unique("cmdline")));
+        let typing_elsewhere = self.layers.is_renaming() || ctx.memory(|m| m.focused().is_some_and(|f| f != egui::Id::unique("cmdline")));
         let ctrl = Modifiers::COMMAND;
         let shift_ctrl = Modifiers::COMMAND | Modifiers::SHIFT;
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
