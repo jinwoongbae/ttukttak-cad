@@ -1,3 +1,5 @@
+Copyright 2026 The Ttukttak Project Authors (뚝딱체, Ttukttak)
+
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.
 

@@ -20,9 +20,10 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
-# The program code is set in Noto Sans KR Bold, cut down to A-Z, 0-9 and
-# space (SIL Open Font License, assets/brand/fonts/OFL.txt).
-FONT = ROOT / "assets" / "brand" / "fonts" / "NotoSansKR-Bold-icon.otf"
+# The program code is set in 뚝딱체 Black (the series' own typeface, from
+# ttukttak-font), cut down to A-Z, 0-9 and space. SIL Open Font License:
+# assets/brand/fonts/OFL.txt.
+FONT = ROOT / "assets" / "brand" / "fonts" / "Ttukttak-Black-icon.ttf"
 S = 1024  # design size; everything is drawn 4x and scaled down
 SS = 4
 
