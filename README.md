@@ -79,6 +79,24 @@ cargo run -- --script samples/demo_script.txt out.png iso
 `--script`는 명령줄 입력을 한 줄씩 실행합니다(빈 줄 = Enter, `#select 0 3`, `#pick 번호 x,y`, `#open`, `#save`).
 `samples/make_sample.py`는 테스트 도면(CP949, 블록·대칭 삽입, 볼록 폴리선, 3D 면, 3D 폴리선)을 만듭니다.
 
+## 코드 구조
+
+[Feature-Sliced Design](https://feature-sliced.design)을 따릅니다. 위 레이어는 아래 레이어만 쓰고, 같은 레이어의 기능끼리는 서로 쓰지 않습니다(`cargo test`의 `layers` 시험이 확인).
+
+```
+src/
+  app/        창 전체: 상태, 파일, 보기, 명령줄·단축키, 리본, 도면 영역, 상태 표시줄,
+              명령 이름표(commands: 입력한 이름 → 명령)
+  widgets/    레이어 패널, 속성 패널
+  features/   명령 묶음 하나씩: draw, modify, solid, text, hatch, dimension, block, image, layout
+  entities/   drawing (모델, 기하, 문자·치수·해치·블록·솔리드, 그리기, 고르기, 색·선 종류 고르기 ui,
+              api: dxf·dwg·acis·ole·metafile·proxy 읽고 쓰기)
+              session (선택, 되돌리기, 실행 중인 명령, 명령의 틀 command)
+  shared/     ui (테마, 아이콘, 버튼) · lib (카메라, 한글 자판, 숫자 쓰기)
+```
+
+세션은 명령을 직접 알지 않고, 만들 때 `app::commands::by_name`을 받아 이름으로 찾습니다. 새 명령은 기능 폴더의 `model.rs`에 만들고 `app/commands.rs`에 이름을 적습니다.
+
 ## 다음 단계
 
 1. 구·원통·원뿔 만들기, 3D 회전(ROTATE3D)

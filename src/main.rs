@@ -14,6 +14,8 @@
 mod app;
 mod entities;
 mod features;
+#[cfg(test)]
+mod layers;
 mod shared;
 mod widgets;
 
