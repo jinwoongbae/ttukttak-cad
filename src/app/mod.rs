@@ -1,6 +1,10 @@
 //! Main window: menu, ribbon, layer and property panels, command line,
 //! status bar and the interactive 3D viewport.
 
+pub mod commands;
+#[cfg(test)]
+mod tests;
+
 use crate::shared::lib::camera::{Camera, Projection, StdView};
 use crate::entities::drawing::model::{Color, Document, EntColor, Geom};
 use crate::entities::drawing::api::dxf::LoadReport;
@@ -8,7 +12,8 @@ use crate::entities::drawing::geom;
 use crate::entities::drawing::pick::{self, Projector, Snap, SnapKind};
 use crate::entities::drawing::render::{self, Viewport, WorldLine};
 use crate::entities::session::{LogKind, Session};
-use crate::features::tools::{GripCmd, Op};
+use crate::entities::session::command::Op;
+use crate::features::modify::model::GripCmd;
 use crate::shared::ui::icons::{self, Icon};
 use crate::shared::ui::theme;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
@@ -164,7 +169,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
         let mut app = App {
-            s: Session::default(),
+            s: Session::new(commands::by_name),
             report: LoadReport::default(),
             camera: Camera { view_height: 400.0, ..Camera::default() },
             space_cams: std::collections::HashMap::new(),
@@ -356,7 +361,7 @@ impl App {
     fn run(&mut self, cmd: &str) {
         self.cmd_text.clear();
         // Images: pick the file in a dialog, then place it.
-        if crate::features::tools::by_name(cmd).is_some_and(|c| c.name() == "이미지") {
+        if commands::by_name(cmd).is_some_and(|c| c.name() == "이미지") {
             let Some(p) = rfd::FileDialog::new().add_filter("이미지", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "gif"]).pick_file() else { return };
             self.s.start(cmd);
             self.s.submit(&p.to_string_lossy());
@@ -389,7 +394,7 @@ impl App {
                 return;
             }
             // Typed image commands also get the file dialog.
-            if crate::features::tools::by_name(t).is_some_and(|c| c.name() == "이미지") {
+            if commands::by_name(t).is_some_and(|c| c.name() == "이미지") {
                 self.run(t);
                 return;
             }
@@ -1563,7 +1568,7 @@ impl App {
                 let sp = resp.interact_pointer_pos().map(|p| DVec2::new(p.x as f64, p.y as f64));
                 let on = self.hover.zip(sp).and_then(|(i, sp)| pick::entity_distance(&self.s.doc, &self.s.cache, &proj, i, sp)).map(|(_, p)| p);
                 let at = on.or(cursor).unwrap_or(DVec3::ZERO);
-                self.s.feed(crate::features::tools::Input::Pick(self.hover, at));
+                self.s.feed(crate::entities::session::command::Input::Pick(self.hover, at));
             } else if let (Some((e, k)), true) = (self.hot_grip, self.s.cmd.is_none()) {
                 let from = geom::grips(&self.s.doc.entities[e].geom)[k];
                 self.s.start_cmd(Box::new(GripCmd { entity: e, grip: k, from }));

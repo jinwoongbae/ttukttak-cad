@@ -19,9 +19,8 @@ mod shared;
 use std::path::PathBuf;
 
 use entities::drawing::api::{dwg, dxf_r2000};
-use entities::drawing::{render, text};
+use entities::drawing::render;
 use entities::session;
-use features::tools;
 use shared::lib::camera;
 
 fn main() -> Result<(), String> {
@@ -84,7 +83,7 @@ fn shot_cmd(args: &[String]) -> Result<(), String> {
     let (doc, report) = dwg::load_path(std::path::Path::new(input)).map_err(|e| format!("{input}: {e}"))?;
     eprintln!("entities: {}, layers: {}, encoding: {}, unsupported: {:?}", doc.entities.len(), doc.layers.len(), report.encoding, report.unsupported);
     eprintln!("layouts: {:?}", doc.layouts.iter().map(|l| (l.name.as_str(), l.entities.len())).collect::<Vec<_>>());
-    let mut s = session::Session::default();
+    let mut s = session::Session::new(app::commands::by_name);
     s.set_document(doc, None);
     // `sheet:N` shows the N-th layout (from 1) instead of the model.
     let sheet = rest.iter().find_map(|a| a.strip_prefix("sheet:")?.parse::<usize>().ok());
@@ -101,7 +100,7 @@ fn script_cmd(args: &[String]) -> Result<(), String> {
         return Err("사용법: --script <스크립트.txt> <출력.png> [보기] [WxH]".into());
     };
     let text = std::fs::read_to_string(script).map_err(|e| format!("{script}: {e}"))?;
-    let mut s = session::Session::default();
+    let mut s = session::Session::new(app::commands::by_name);
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix('#') {
@@ -117,7 +116,7 @@ fn script_cmd(args: &[String]) -> Result<(), String> {
                     // #pick <entity> <x,y[,z]>: click an object at a point.
                     let i: usize = parts.next().and_then(|v| v.parse().ok()).ok_or("#pick 번호 좌표")?;
                     let p = parts.next().and_then(|v| session::parse_point(v, None, glam::DVec3::Z)).ok_or("#pick 좌표")?;
-                    s.feed(tools::Input::Pick(Some(i), p));
+                    s.feed(session::command::Input::Pick(Some(i), p));
                 }
                 Some("select") => {
                     let items: Vec<&str> = parts.collect();
