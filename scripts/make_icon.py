@@ -54,3 +54,25 @@ out = im.resize((256, 256), Image.LANCZOS)
 out.save(root / "assets" / "icon.png")
 out.save(root / "assets" / "icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 print("wrote assets/icon.png, assets/icon.ico")
+
+# Microsoft Store (MSIX) logos, in assets/msix. The tile already has its
+# own margin; on wide tiles it sits in the middle of a transparent strip.
+msix = root / "assets" / "msix"
+msix.mkdir(exist_ok=True)
+def logo(name, w, h=None):
+    h = h or w
+    side = min(w, h)
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    canvas.paste(im.resize((side, side), Image.LANCZOS), ((w - side) // 2, (h - side) // 2))
+    canvas.save(msix / name)
+logo("StoreLogo.png", 50)
+logo("Square44x44Logo.png", 44)
+logo("Square150x150Logo.png", 150)
+logo("Wide310x150Logo.png", 310, 150)
+logo("Square310x310Logo.png", 310)
+logo("SmallTile.png", 71)
+# Taskbar and Start list sizes, drawn as they are (no plate behind).
+for s in (16, 24, 32, 48, 256):
+    logo(f"Square44x44Logo.targetsize-{s}.png", s)
+    logo(f"Square44x44Logo.targetsize-{s}_altform-unplated.png", s)
+print("wrote assets/msix/*.png")
