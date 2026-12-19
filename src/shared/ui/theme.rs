@@ -78,6 +78,7 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(72, 78, 88));
     v.widgets.active.bg_fill = ACCENT_DIM;
     v.widgets.active.weak_bg_fill = ACCENT_DIM;
+    steady_widgets(&mut v);
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, v);
 
@@ -95,4 +96,70 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.interact_size.y = 24.0;
         s.spacing.menu_margin = egui::Margin::same(6);
     });
+}
+
+/// Every widget state gets a 1px border (clear where none shows) and no
+/// grow-on-hover. egui keeps a button's size steady across hover only when
+/// the states agree on these; a button given its own `.stroke(...)` would
+/// otherwise shrink on hover and push everything beside it (as in 뚝딱문서).
+fn steady_widgets(v: &mut Visuals) {
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.expansion = 0.0;
+        if w.bg_stroke.width != 1.0 {
+            w.bg_stroke = Stroke::new(1.0, if w.bg_stroke.width > 0.0 { w.bg_stroke.color } else { Color32::TRANSPARENT });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{self, Color32, Stroke};
+
+    /// Every kind of egui widget the program uses, laid out with the
+    /// program's own look; the place and size of each.
+    fn layout(pointer: Option<egui::Pos2>) -> Vec<egui::Rect> {
+        let ctx = egui::Context::default();
+        super::apply(&ctx);
+        let mut out = Vec::new();
+        let (mut on, mut off, mut n, mut f, mut text, mut col) = (true, false, 1, 0.5f32, String::from("글자"), Color32::RED);
+        for frame in 0..4 {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), ..Default::default() };
+            if let Some(p) = pointer.filter(|_| frame > 0) {
+                input.events.push(egui::Event::PointerMoved(p));
+            }
+            out.clear();
+            let mut o = ctx.run_ui(input, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    out.push(ui.button("버튼").rect);
+                    out.push(ui.small_button("작은").rect);
+                    out.push(ui.add(egui::Button::new("틀 없음").frame(false)).rect);
+                    out.push(ui.add(egui::Button::new("색").fill(Color32::DARK_GREEN).stroke(Stroke::new(1.0, Color32::GREEN))).rect);
+                    out.push(ui.add(egui::Button::selectable(true, "고름")).rect);
+                    out.push(ui.selectable_label(false, "안 고름").rect);
+                    out.push(ui.checkbox(&mut on, "체크").rect);
+                    out.push(ui.radio(off, "라디오").rect);
+                    out.push(ui.toggle_value(&mut off, "토글").rect);
+                    out.push(ui.add(egui::DragValue::new(&mut n)).rect);
+                    out.push(ui.add(egui::Slider::new(&mut f, 0.0..=1.0)).rect);
+                    out.push(egui::ComboBox::from_id_salt("c").selected_text("목록").show_ui(ui, |_| {}).response.rect);
+                    out.push(ui.menu_button("메뉴", |_| {}).response.rect);
+                    out.push(ui.color_edit_button_srgba(&mut col).rect);
+                    out.push(ui.add(egui::TextEdit::singleline(&mut text).desired_width(80.0)).rect);
+                    out.push(ui.hyperlink_to("링크", "https://example.com").rect);
+                });
+                out.push(egui::CollapsingHeader::new("접기").show(ui, |ui| ui.label("안")).header_response.rect);
+            });
+            o.textures_delta.clear();
+        }
+        out
+    }
+
+    #[test]
+    fn nothing_moves_or_resizes_under_the_pointer() {
+        let still = layout(None);
+        for (i, r) in still.iter().enumerate() {
+            let hovered = layout(Some(r.center()));
+            assert_eq!(still, hovered, "widget {i} changed size (or moved others) when pointed at");
+        }
+    }
 }
