@@ -3,9 +3,25 @@
 use super::*;
 
 impl App {
+    /// Another drawing given on the command line.
+    pub fn open_more(&mut self, path: &Path) {
+        self.open_path(path);
+    }
+
+    /// Opens a drawing in its own tab (the empty one on screen is used; a
+    /// drawing already open is shown).
     pub(super) fn open_path(&mut self, path: &Path) {
+        if let Some(i) = self.tab_of(path) {
+            self.switch_to(i);
+            self.s.info(format!("이미 열려 있습니다: {}", path.display()));
+            return;
+        }
         crate::entities::drawing::text::set_drawing_dir(path.parent());
         let result = crate::entities::drawing::api::dwg::load_path(path);
+        if result.is_ok() && !self.untouched() {
+            self.new_tab();
+            crate::entities::drawing::text::set_drawing_dir(path.parent());
+        }
         match result {
             Ok((doc, report)) => {
                 let n = doc.entities.len();
@@ -31,7 +47,10 @@ impl App {
     }
 
     pub(super) fn request(&mut self, what: Pending) {
-        if self.s.modified || self.s.block_edit_changed() {
+        // New and open make a tab of their own: nothing to lose.
+        if matches!(what, Pending::New | Pending::Open | Pending::OpenPath(_)) {
+            self.do_pending(what);
+        } else if self.s.modified || self.s.block_edit_changed() {
             self.pending = Some(what);
         } else {
             self.do_pending(what);
@@ -40,21 +59,15 @@ impl App {
 
     pub(super) fn do_pending(&mut self, what: Pending) {
         match what {
-            Pending::New => {
-                self.space_cams.clear();
-                self.cam_space = None;
-                self.s.set_document(Document::default(), None);
-                self.report = LoadReport::default();
-                self.camera = Camera { view_height: 400.0, ..Camera::default() };
-                self.s.info("새 도면");
-            }
+            Pending::New => self.new_tab(),
             Pending::Open => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("도면 (DXF, DWG)", &["dxf", "dwg"]).add_filter("DXF", &["dxf"]).add_filter("DWG", &["dwg"]).pick_file() {
+                for p in rfd::FileDialog::new().add_filter("도면 (DXF, DWG)", &["dxf", "dwg"]).add_filter("DXF", &["dxf"]).add_filter("DWG", &["dwg"]).pick_files().unwrap_or_default() {
                     self.open_path(&p);
                 }
             }
             Pending::OpenPath(p) => self.open_path(&p),
             Pending::Close => self.close_confirmed = true,
+            Pending::CloseTab => self.close_now(),
         }
     }
 

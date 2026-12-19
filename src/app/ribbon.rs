@@ -12,6 +12,9 @@ impl App {
                 if menu_item(ui, "열기…", "Ctrl+O") {
                     self.request(Pending::Open);
                 }
+                if menu_item(ui, "이 탭 닫기", "Ctrl+W") {
+                    self.close_tab(self.cur);
+                }
                 ui.separator();
                 if menu_item(ui, "저장", "Ctrl+S") {
                     self.save(false);

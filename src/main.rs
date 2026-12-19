@@ -35,6 +35,7 @@ fn main() -> Result<(), String> {
     }
 
     let open = args.first().filter(|a| !a.starts_with("--")).map(PathBuf::from);
+    let more: Vec<PathBuf> = args.iter().skip(1).take_while(|a| !a.starts_with("--")).map(PathBuf::from).collect();
     let demo = args.iter().position(|a| a == "--demo").map(|i| {
         let script = args.get(i + 1).cloned().unwrap_or_default();
         let cursor = args.get(i + 2).and_then(|c| c.split_once(',')).and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
@@ -54,6 +55,10 @@ fn main() -> Result<(), String> {
     };
     eframe::run_native("뚝딱캐드", options, Box::new(move |cc| {
         let mut app = app::App::new(cc, open);
+        // More drawings after the first open in tabs of their own.
+        for p in &more {
+            app.open_more(p);
+        }
         app.capture = capture;
         if let Some((script, cursor)) = &demo {
             app = app.with_demo(script, *cursor);

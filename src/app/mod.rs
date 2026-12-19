@@ -7,13 +7,14 @@ mod dialogs;
 mod files;
 mod ribbon;
 mod status_bar;
+mod tabs;
 mod view;
 mod viewport;
 #[cfg(test)]
 mod tests;
 
 use crate::shared::lib::camera::{Camera, Projection, StdView};
-use crate::entities::drawing::model::{Document, Geom};
+use crate::entities::drawing::model::Geom;
 use crate::entities::drawing::api::dxf::LoadReport;
 use crate::entities::drawing::geom;
 use crate::entities::drawing::pick::{self, Projector, Snap, SnapKind};
@@ -39,7 +40,10 @@ enum Pending {
     Open,
     /// A drawing dropped onto the window.
     OpenPath(PathBuf),
+    /// Closing the window (asked for each drawing with changes in turn).
     Close,
+    /// Closing the tab on screen.
+    CloseTab,
 }
 
 pub struct App {
@@ -85,6 +89,9 @@ pub struct App {
     /// `--capture`: save a frame here, then quit.
     pub capture: Option<PathBuf>,
     frames: u32,
+    /// Every open drawing; the one on screen is None (its state is in the fields above).
+    tabs: Vec<Option<tabs::Tab>>,
+    cur: usize,
 }
 
 impl App {
@@ -153,6 +160,8 @@ impl App {
             text_edit: Default::default(),
             capture: None,
             frames: 0,
+            tabs: vec![None],
+            cur: 0,
         };
         app.s.info("뚝딱캐드에 오신 것을 환영합니다. 명령을 입력하거나 위의 도구를 누르세요. (예: L = 선, C = 원)");
         if let Some(p) = open {
@@ -224,12 +233,18 @@ impl eframe::App for App {
         if let Some(p) = dropped.filter(|_| self.pending.is_none()) {
             self.request(Pending::OpenPath(p));
         }
-        // Closing with unsaved changes asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && (self.s.modified || self.s.block_edit_changed()) && !self.close_confirmed {
+        // Closing with unsaved changes asks first, each drawing in turn.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.pending.is_none()
+            && let Some(i) = self.first_dirty()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.switch_to(i);
             self.pending = Some(Pending::Close);
         }
         if self.close_confirmed {
+            // That drawing is dealt with: try again (the next one asks, or the window closes).
+            self.close_confirmed = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.shortcuts(&ctx, now);
@@ -237,6 +252,7 @@ impl eframe::App for App {
         let bar = |fill| egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 2));
         egui::Panel::top("menu").frame(bar(theme::PANEL_DARK)).show(ui, |ui| self.menu_bar(ui, now));
         egui::Panel::top("ribbon").frame(bar(theme::PANEL).stroke(Stroke::new(1.0, theme::BORDER))).show(ui, |ui| self.ribbon(ui, now));
+        egui::Panel::top("tabs").frame(egui::Frame::new().fill(theme::PANEL_DARK).stroke(Stroke::new(1.0, theme::BORDER)).inner_margin(egui::Margin::symmetric(0, 1))).show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status").frame(bar(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("cmdline").frame(bar(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 2))).show(ui, |ui| self.command_line(ui, now));
         egui::Panel::left("layers").resizable(true).default_size(230.0).frame(bar(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| self.layers.show(ui, &mut self.s));

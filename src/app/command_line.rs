@@ -126,6 +126,18 @@ impl App {
         if consume(ctrl, Key::O) {
             self.request(Pending::Open);
         }
+        if consume(ctrl, Key::W) {
+            self.close_tab(self.cur);
+        }
+        // Ctrl+Tab / Ctrl+Shift+Tab: the next or previous drawing.
+        if self.tabs.len() > 1 {
+            let n = self.tabs.len();
+            if consume(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+                self.switch_to((self.cur + n - 1) % n);
+            } else if consume(Modifiers::CTRL, Key::Tab) {
+                self.switch_to((self.cur + 1) % n);
+            }
+        }
         if consume(shift_ctrl, Key::Z) || consume(ctrl, Key::Y) {
             self.s.redo();
         }
