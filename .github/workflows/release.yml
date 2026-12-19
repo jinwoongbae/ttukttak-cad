@@ -36,7 +36,7 @@ jobs:
           $h = (Get-FileHash $zip -Algorithm SHA256).Hash
           if ($h -ne 'D1470A554DF855D6ADC6423E6E6DC564FF1AC64506D552C34816CE6B454E23DA') { throw "LibreDWG hash $h" }
           Expand-Archive $zip "$env:RUNNER_TEMP\libredwg"
-          foreach ($f in 'dwg2dxf.exe', 'dwgread.exe', 'libredwg-0.dll', 'libiconv-2.dll') {
+          foreach ($f in 'dwg2dxf.exe', 'dwgread.exe', 'dxf2dwg.exe', 'libredwg-0.dll', 'libiconv-2.dll') {
             $src = Get-ChildItem "$env:RUNNER_TEMP\libredwg" -Recurse -Filter $f | Select-Object -First 1
             Copy-Item $src.FullName third_party\libredwg\ -Force
           }

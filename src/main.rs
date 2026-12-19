@@ -1,13 +1,6 @@
 //! 뚝딱캐드 (TtukttakCAD) — a free 2D/3D CAD program.
 //!
-//! Usage:
-//!   ttukttak-cad [drawing.dxf]
-//!   ttukttak-cad --shot <drawing.dxf> <out.png> [top|front|right|iso] [WxH] [sheet:N]
-//!       Render a drawing headless to a PNG (for checking the renderer).
-//!   ttukttak-cad --script <script.txt> <out.png> [top|front|right|iso] [WxH]
-//!       Run command-line input (one entry per line; empty line = Enter)
-//!       on a new drawing, then render it. `#open <file.dxf>`,
-//!       `#select all|<index>…` and `#save <file.dxf>` are also understood.
+//! Usage: `ttukttak-cad --help` (the text is `app::script::USAGE`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -21,16 +14,37 @@ mod widgets;
 
 use std::path::PathBuf;
 
-use entities::drawing::api::{dwg, dxf_r2000};
-use entities::drawing::render;
+use entities::drawing::api::dwg;
 use entities::session;
 use shared::lib::camera;
 
-fn main() -> Result<(), String> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("오류: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("--shot") => return shot_cmd(&args[1..]),
-        Some("--script") => return script_cmd(&args[1..]),
+        Some("--mcp") => return app::mcp::serve(),
+        Some(c @ ("--help" | "-h" | "/?" | "--commands" | "--info" | "--shot" | "--script")) => {
+            attach_console();
+            return match c {
+                "--commands" => {
+                    println!("{}", app::script::SCRIPT_COMMANDS);
+                    Ok(())
+                }
+                "--info" => info_cmd(&args[1..]),
+                "--shot" => shot_cmd(&args[1..]),
+                "--script" => script_cmd(&args[1..]),
+                _ => {
+                    print!("{}", app::script::USAGE);
+                    Ok(())
+                }
+            };
+        }
         _ => {}
     }
 
@@ -68,13 +82,7 @@ fn main() -> Result<(), String> {
 }
 
 fn parse_view(rest: &[String]) -> (camera::StdView, u32, u32) {
-    use camera::StdView;
-    let view = match rest.first().map(String::as_str).unwrap_or("top") {
-        "front" => StdView::Front,
-        "right" => StdView::Right,
-        "iso" => StdView::Iso,
-        _ => StdView::Top,
-    };
+    let view = app::headless::view_named(rest.first().map(String::as_str).unwrap_or("top"));
     let (w, h) = rest
         .get(1)
         .and_then(|s| s.split_once('x'))
@@ -103,75 +111,83 @@ fn shot_cmd(args: &[String]) -> Result<(), String> {
     render_png(&s, view, w, h, output)
 }
 
+fn info_cmd(args: &[String]) -> Result<(), String> {
+    let input = args.first().ok_or("사용법: --info <도면> [--all]")?;
+    let s = open_session(input)?;
+    let limit = if args.iter().any(|a| a == "--all") { usize::MAX } else { 200 };
+    let v = serde_json::json!({"drawing": app::describe::summary(&s), "list": app::describe::entities(&s.doc, None, 0, limit)});
+    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    Ok(())
+}
+
+fn open_session(input: &str) -> Result<session::Session, String> {
+    let p = std::path::Path::new(input);
+    crate::entities::drawing::text::set_drawing_dir(p.parent());
+    let (doc, _) = dwg::load_path(p).map_err(|e| format!("{input}: {e}"))?;
+    let mut s = session::Session::new(app::commands::by_name);
+    s.set_document(doc, Some(p.into()));
+    Ok(s)
+}
+
 fn script_cmd(args: &[String]) -> Result<(), String> {
-    let [script, output, rest @ ..] = args else {
-        return Err("사용법: --script <스크립트.txt> <출력.png> [보기] [WxH]".into());
+    let json = args.iter().any(|a| a == "--json");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    let [script, rest @ ..] = args.as_slice() else {
+        return Err("사용법: --script <스크립트.txt> [그림.png] [보기] [가로x세로] [--json]".into());
+    };
+    // The picture is optional: the next word is it when it names a .png.
+    let (output, rest) = match rest.split_first() {
+        Some((o, r)) if o.to_ascii_lowercase().ends_with(".png") => (Some(o.as_str()), r),
+        _ => (None, rest),
     };
     let text = std::fs::read_to_string(script).map_err(|e| format!("{script}: {e}"))?;
     let mut s = session::Session::new(app::commands::by_name);
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix('#') {
-            let mut parts = rest.split_whitespace();
-            match parts.next() {
-                Some("open") => {
-                    let p = parts.next().ok_or("#open 경로")?;
-                    crate::entities::drawing::text::set_drawing_dir(std::path::Path::new(p).parent());
-                    let (doc, _) = dwg::load_path(std::path::Path::new(p))?;
-                    s.set_document(doc, Some(p.into()));
-                }
-                Some("pick") => {
-                    // #pick <entity> <x,y[,z]>: click an object at a point.
-                    let i: usize = parts.next().and_then(|v| v.parse().ok()).ok_or("#pick 번호 좌표")?;
-                    let p = parts.next().and_then(|v| session::parse_point(v, None, glam::DVec3::Z)).ok_or("#pick 좌표")?;
-                    s.feed(session::command::Input::Pick(Some(i), p));
-                }
-                Some("select") => {
-                    let items: Vec<&str> = parts.collect();
-                    if items == ["all"] {
-                        s.select_all();
-                    } else {
-                        s.select(items.iter().filter_map(|x| x.parse().ok()), false);
-                    }
-                }
-                Some("save") => {
-                    let p = parts.next().ok_or("#save 경로")?;
-                    std::fs::write(p, dxf_r2000::write(&s.doc)).map_err(|e| e.to_string())?;
-                }
-                _ => {} // comment
-            }
-            continue;
+    let ran = app::script::run(&mut s, &text);
+    let (log, errors) = app::describe::log_text(&s);
+    print!("{log}");
+    ran?;
+    if s.cmd.is_some() || s.selecting {
+        println!("(끝나지 않은 명령: {})", s.prompt());
+    }
+    println!("객체 {}개", s.doc.entities.len());
+    if let Some(output) = output {
+        let (view, w, h) = parse_view(rest);
+        render_png(&s, view, w, h, output)?;
+    }
+    if json {
+        let v = serde_json::json!({"drawing": app::describe::summary(&s), "list": app::describe::entities(&s.doc, None, 0, usize::MAX)});
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+    if errors > 0 {
+        return Err(format!("명령 오류 {errors}개"));
+    }
+    Ok(())
+}
+
+/// A program built for windows has no console: when run from one, write
+/// to it (unless the output already goes to a file or a pipe).
+fn attach_console() {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> isize;
+            fn AttachConsole(pid: u32) -> i32;
         }
-        s.submit(line);
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: plain Win32 calls with no pointers.
+        unsafe {
+            let h = GetStdHandle(STD_OUTPUT_HANDLE);
+            if h == 0 || h == -1 {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
     }
-    for (_, l) in &s.log {
-        eprintln!("{l}");
-    }
-    let (view, w, h) = parse_view(rest);
-    render_png(&s, view, w, h, output)
 }
 
 fn render_png(s: &session::Session, view: camera::StdView, w: u32, h: u32, output: &str) -> Result<(), String> {
-    use eframe::wgpu;
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).map_err(|e| format!("GPU 어댑터 없음: {e}"))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("GPU 장치 생성 실패: {e}"))?;
-
-    let mut cam = camera::Camera::default();
-    cam.set_view(view);
-    if let Some((lo, hi)) = s.doc.bounds() {
-        cam.fit(lo, hi, w as f64 / h as f64);
-    }
-    let mut vp = render::Viewport::new(&device);
-    vp.upload(&device, &queue, &s.doc, &s.cache, s.model_cache.as_ref(), &s.sel, 1.0);
-    vp.render(&device, &queue, &cam, [w, h], 1.0, true, &[]);
-    let (w, h, px) = vp.read_pixels(&device, &queue).ok_or("읽기 실패")?;
-
-    let file = std::fs::File::create(output).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().and_then(|mut wr| wr.write_image_data(&px)).map_err(|e| e.to_string())?;
-    eprintln!("wrote {output} ({w}x{h})");
+    let png = app::headless::Gpu::new()?.render_png(s, view, w, h)?;
+    std::fs::write(output, png).map_err(|e| e.to_string())?;
+    println!("그림: {output} ({w}x{h})");
     Ok(())
 }

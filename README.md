@@ -17,7 +17,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
 `dist\ttukttak-cad-<버전>-windows-x64\` 폴더와 같은 이름의 `.zip`이 생깁니다.
-안에는 `ttukttak-cad.exe`, DWG 변환기(`libredwg\`), `LICENSE`, 이 README, 예제 도면이 들어 있습니다.
+안에는 `ttukttak-cad.exe`, DWG 변환기(`libredwg\`: 읽기·저장), `LICENSE`, 이 README, 예제 도면이 들어 있습니다.
 C 런타임을 exe 안에 넣어 빌드하므로(`.cargo/config.toml`) Visual C++ 재배포 패키지가 없는 PC에서도 실행됩니다.
 
 [Inno Setup](https://jrsoftware.org/isdl.php) 7이 깔려 있으면 설치 파일 `dist\ttukttak-cad-<버전>-setup.exe`도 함께 만듭니다(`installer\ttukttak-cad.iss`).
@@ -49,7 +49,7 @@ C 런타임을 exe 안에 넣어 빌드하므로(`.cargo/config.toml`) Visual C+
 - **실행 취소/다시 실행**, 속성 패널에서 레이어·색상·좌표·반지름·길이 편집
 - **레이어:** 추가, 현재 레이어, 켜기/끄기, 색상, 선 종류, 이름 바꾸기(더블클릭)
 - **선 종류:** 파선(DASHED)·숨은선(HIDDEN)·중심선(CENTER)·일점쇄선(DASHDOT)·이점쇄선(PHANTOM)·점선(DOT)과 도면에 정의된 선 종류. 레이어별(ByLayer)·블록별(ByBlock)·객체별 지정, 도면 전체 선 종류 축척(LTSCALE)과 객체별 축척. 점선 간격은 도면 단위라 확대해도 종이에서처럼 유지되고, 블록 안에서는 삽입 축척을 따름. 너무 촘촘해 보이지 않는 점선은 실선으로 그림
-- **파일:** DWG 열기(R13~2018 등 모든 버전, GNU LibreDWG `dwg2dxf`로 변환해 읽음 — `third_party/libredwg` 참고. DWG로 연 도면은 DXF로 저장), DXF 열기(ASCII, CP949/UTF-8, 블록 펼침, TEXT/MTEXT/속성/치수, ELLIPSE/SPLINE/HATCH, 표 ACAD_TABLE, 지시선 LEADER·다중 지시선 MULTILEADER, 다중선 MLINE, 구성선 XLINE/RAY, 호 길이 치수, 선 종류 LTYPE, 동적 블록의 숨김 상태 반영, 3D 솔리드·곡면, 메쉬 MESH, 나선 HELIX, 모양 SHAPE(.shx), MPOLYGON, 원호 정렬 문자·RTEXT. 다른 프로그램(Civil 3D, 天正 등)의 사용자 정의 객체는 함께 저장된 그림(프록시 그래픽)으로 표시하고, 그림 없이 저장된 객체는 보낸 쪽에 요청할 방법을 안내. 통과점만 있는 스플라인은 그 점들을 지나는 3차 곡선으로 그림), DXF 저장(R2000/AC1015, CP949 — 해치 패턴·치수·타원·스플라인·여러 줄 문자를 그대로 유지, 이 프로그램이 저장한 치수는 다시 열어도 치수로 편집 가능), 파일 → R12 DXF로 내보내기(구버전 프로그램용: 해치·치수는 블록, 타원·스플라인은 폴리선)
+- **파일:** DWG 열기(R13~2018 등 모든 버전, GNU LibreDWG `dwg2dxf`로 변환해 읽음 — `third_party/libredwg` 참고. DWG 저장: 무료 ODA File Converter를 설치해 두었으면 그것으로 정확하게, 아니면 함께 들어 있는 LibreDWG `dxf2dwg`로(실험 기능이라 알림) 저장하고, 저장한 DWG를 다시 읽어 객체 수를 맞춰 봄. ODA 변환기가 있으면 DWG로 연 도면을 DWG로 바로 저장), DXF 열기(ASCII, CP949/UTF-8, 블록 펼침, TEXT/MTEXT/속성/치수, ELLIPSE/SPLINE/HATCH, 표 ACAD_TABLE, 지시선 LEADER·다중 지시선 MULTILEADER, 다중선 MLINE, 구성선 XLINE/RAY, 호 길이 치수, 선 종류 LTYPE, 동적 블록의 숨김 상태 반영, 3D 솔리드·곡면, 메쉬 MESH, 나선 HELIX, 모양 SHAPE(.shx), MPOLYGON, 원호 정렬 문자·RTEXT. 다른 프로그램(Civil 3D, 天正 등)의 사용자 정의 객체는 함께 저장된 그림(프록시 그래픽)으로 표시하고, 그림 없이 저장된 객체는 보낸 쪽에 요청할 방법을 안내. 통과점만 있는 스플라인은 그 점들을 지나는 3차 곡선으로 그림), DXF 저장(R2000/AC1015, CP949 — 해치 패턴·치수·타원·스플라인·여러 줄 문자를 그대로 유지, 이 프로그램이 저장한 치수는 다시 열어도 치수로 편집 가능), 파일 → R12 DXF로 내보내기(구버전 프로그램용: 해치·치수는 블록, 타원·스플라인은 폴리선)
 
 ### 글꼴
 
@@ -69,14 +69,48 @@ C 런타임을 exe 안에 넣어 빌드하므로(`.cargo/config.toml`) Visual C+
 | 오른쪽 드래그 / Shift+가운데 드래그 | 회전 |
 | Z · Home · 가운데 더블클릭 | 전체 보기 |
 
-## 확인용 (헤드리스)
+## AI로 그리기 (MCP)
+
+`ttukttak-cad --mcp`는 MCP(Model Context Protocol) 서버로 돌아갑니다. Claude 같은 AI가
+명령줄에 치듯 도면을 그리고, 그림으로 결과를 보고 고친 뒤 DXF로 저장합니다. 창은 뜨지 않습니다.
+
+Claude Code에 붙이기:
+
+```
+claude mcp add ttukttak-cad -- "C:\경로\ttukttak-cad.exe" --mcp
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{ "mcpServers": { "ttukttak-cad": { "command": "C:\\경로\\ttukttak-cad.exe", "args": ["--mcp"] } } }
+```
+
+도구: `run_commands`(명령줄 입력), `render`(그림으로 보기), `drawing_info`, `list_entities`,
+`select`, `set_layer`, `set_properties`, `new_drawing`, `open_drawing`, `save_drawing`(DXF 또는 DWG).
+
+## 명령줄로 쓰기 (창 없이)
+
+창을 띄우지 않고 도면을 그리고 고치고 저장합니다. 사람도, 명령을 실행할 수 있는 AI(Claude Code 등)도
+MCP 등록 없이 바로 쓸 수 있습니다. `ttukttak-cad --help`가 사용법을, `--commands`가 명령과 예를 보여 줍니다.
+
+```
+ttukttak-cad --script 평면도.txt 결과.png --json   # 명령 실행 → 기록, 그림, 객체 목록(JSON)
+ttukttak-cad --info 도면.dwg                        # 도면 요약과 객체 목록(JSON)
+ttukttak-cad --shot 도면.dxf 그림.png iso 1600x1000  # 도면을 그림으로
+```
+
+스크립트는 명령줄에 칠 것을 한 줄에 하나씩 적습니다(빈 줄 = Enter). `#open`, `#layer 이름 색`,
+`#select 번호…|all|none`, `#pick 번호 x,y`, `#save 파일.dxf|dwg`도 씁니다. 실행하면 명령줄 기록
+(`>` 입력, `오류:` …)을 출력하고, 명령 오류가 있으면 종료 코드 1로 끝납니다.
+
+## 확인용
 
 ```
 cargo run -- --shot samples/sample.dxf out.png [top|front|right|iso] [1280x800]
 cargo run -- --script samples/demo_script.txt out.png iso
 ```
 
-`--script`는 명령줄 입력을 한 줄씩 실행합니다(빈 줄 = Enter, `#select 0 3`, `#pick 번호 x,y`, `#open`, `#save`).
 `--demo <스크립트> --capture <out.png>`는 같은 입력을 창에서 실행해 한 장면을 찍습니다(`#select`, `#sheet N`, `#edit N`: 문자 N의 고치기 창).
 `samples/make_sample.py`는 테스트 도면(CP949, 블록·대칭 삽입, 볼록 폴리선, 3D 면, 3D 폴리선)을 만듭니다.
 

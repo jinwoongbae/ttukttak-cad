@@ -81,26 +81,42 @@ impl App {
         // A drawing that had entities we could not read would lose them if
         // written over its original file.
         let lossy = !self.report.unsupported.is_empty();
-        // DWG is read only: a drawing opened from one is saved as DXF.
+        // A DWG goes back to DWG without asking only when the ODA converter
+        // is there; LibreDWG's writing is experimental, so the user chooses.
         let from_dwg = self.s.path.as_deref().is_some_and(crate::entities::drawing::api::dwg::is_dwg);
-        let path = match (&self.s.path, save_as || lossy || from_dwg) {
+        let ask_dwg = from_dwg && crate::entities::drawing::api::dwg_write::oda().is_none();
+        let path = match (&self.s.path, save_as || lossy || ask_dwg) {
             (Some(p), false) => Some(p.clone()),
             _ => {
-                if from_dwg && !save_as {
-                    self.s.info("DWG로는 저장할 수 없어 DXF로 저장합니다. AutoCAD 등에서 그대로 열 수 있습니다.");
+                if ask_dwg && !save_as {
+                    self.s.info("DWG(LibreDWG, 실험 기능) 또는 DXF 중 저장할 형식을 고르세요. DXF는 AutoCAD 등에서 그대로 열립니다.");
                 } else if lossy && !save_as {
                     self.s.error("원본에 지원하지 않는 객체가 있어 덮어쓰지 않고 다른 이름으로 저장합니다.");
                 }
-                let name = self.s.path.as_ref().and_then(|p| p.file_stem()).map(|s| format!("{}.dxf", s.to_string_lossy())).unwrap_or("도면.dxf".into());
-                rfd::FileDialog::new().add_filter("도면 (DXF)", &["dxf"]).set_file_name(name).save_file()
+                let ext = if from_dwg { "dwg" } else { "dxf" };
+                let name = self.s.path.as_ref().and_then(|p| p.file_stem()).map(|s| format!("{}.{ext}", s.to_string_lossy())).unwrap_or(format!("도면.{ext}"));
+                let dialog = if from_dwg {
+                    rfd::FileDialog::new().add_filter("DWG 도면", &["dwg"]).add_filter("DXF 도면", &["dxf"])
+                } else {
+                    rfd::FileDialog::new().add_filter("DXF 도면", &["dxf"]).add_filter("DWG 도면", &["dwg"])
+                };
+                dialog.set_file_name(name).save_file()
             }
         };
         let Some(path) = path else { return false };
-        match std::fs::write(&path, crate::entities::drawing::api::dxf_r2000::write(&self.s.doc)) {
-            Ok(()) => {
+        match crate::entities::drawing::api::dwg_write::write_file(&self.s.doc, &path) {
+            Ok(dwg) => {
                 self.s.modified = false;
                 self.report = LoadReport::default();
-                self.s.info(format!("저장됨: {}", path.display()));
+                match dwg {
+                    Some(saved) => {
+                        self.s.info(saved.message(&path));
+                        if let Some(w) = saved.warning {
+                            self.s.error(w);
+                        }
+                    }
+                    None => self.s.info(format!("저장됨: {}", path.display())),
+                }
                 if self.s.doc.folder.is_none() {
                     self.s.doc.folder = path.parent().map(Into::into);
                 }

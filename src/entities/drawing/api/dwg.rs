@@ -33,7 +33,7 @@ fn reader() -> Option<PathBuf> {
     find_tool("dwgread.exe")
 }
 
-fn find_tool(name: &str) -> Option<PathBuf> {
+pub(super) fn find_tool(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let mut places = vec![dir.join("libredwg").join(name), dir.join(name)];
@@ -124,7 +124,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Runs a LibreDWG tool in `dir`; returns what it said on stderr.
-fn run(tool: &Path, args: &[&str], dir: &Path) -> Result<String, String> {
+pub(super) fn run(tool: &Path, args: &[&str], dir: &Path) -> Result<String, String> {
     let mut cmd = Command::new(tool);
     cmd.args(args).current_dir(dir);
     cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
